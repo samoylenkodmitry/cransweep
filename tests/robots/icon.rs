@@ -44,7 +44,6 @@ fn clear_corners(art: &mut ImageBuffer<Rgba<u8>, Vec<u8>>, radius: f32) {
 }
 
 fn main() -> anyhow::Result<()> {
-    cransweep::avoid_pipeline_cache_crash();
     let (sender, receiver) = mpsc::sync_channel(1);
     AppLauncher::new()
         .with_title("Cransweep icon")

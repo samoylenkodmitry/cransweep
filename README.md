@@ -12,6 +12,7 @@ Each kind of trash has a rule in `src/rules.rs`:
 | CI caches | `~/ci-cache/*/*` and `~/actions-runner/*/_work` | a `Runner.Worker` process runs |
 | Browser code-sign copies | the copies of Chrome, Brave, Teams and Edge that macOS makes under `/var/folders/.../X` | the copy is newer than the running app |
 | App caches | the folders of `~/Library/Caches`, larger than 100 MB, without `com.apple.*` | its app runs, or it changed in the last 10 minutes |
+| Metal archive folders | the `gpuarchiver-*` folders that macOS makes under `/var/folders/.../C/com.apple.gpuarchiver`, one for each Metal binary archive of a process | it changed in the last day |
 | Package manager caches | the caches of uv, npm, bun and Homebrew | the tool runs |
 | Cargo downloads | `~/.cargo/git/checkouts`, `~/.cargo/registry/src` and `cache` | Cargo or rustc runs |
 | Old Gradle versions | Gradle caches and distributions other than the two newest versions | a daemon of the version runs |
@@ -69,7 +70,3 @@ The workflow signs, notarizes and staples the app when the repository has these 
 ## License
 
 Cransweep is available under the Apache License 2.0 or the MIT license, at your choice.
-
-## Known issue
-
-In the headless robot runs at Cranpose `f5a7b54` on macOS 27, the writer thread of the pipeline disk cache crashed in `dispatch_retain` a few seconds after launch. The window app was not tested with the cache on. Cransweep sets `CRANPOSE_PIPELINE_DISK_CACHE=0` at the start of `main` in both.
