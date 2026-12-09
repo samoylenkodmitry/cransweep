@@ -69,7 +69,3 @@ The workflow signs, notarizes and staples the app when the repository has these 
 ## License
 
 Cransweep is available under the Apache License 2.0 or the MIT license, at your choice.
-
-## Known issue
-
-In the headless robot runs at Cranpose `f5a7b54` on macOS 27, the writer thread of the pipeline disk cache crashed in `dispatch_retain` a few seconds after launch. The window app was not tested with the cache on. Cransweep sets `CRANPOSE_PIPELINE_DISK_CACHE=0` at the start of `main` in both.

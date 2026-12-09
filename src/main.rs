@@ -1,7 +1,6 @@
 use cranpose::AppLauncher;
 
 fn main() -> std::process::ExitCode {
-    cransweep::avoid_pipeline_cache_crash();
     cransweep::extend_path();
     env_logger::init();
     if std::env::args().any(|arg| arg == "--list") {

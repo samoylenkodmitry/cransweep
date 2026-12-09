@@ -8,12 +8,12 @@ description = "Finds the disk trash that comes back on a Mac and deletes it on r
 publish = false
 
 [dependencies]
-coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
-cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
-cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
-cranpose-coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
-cranpose-liquid = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
-cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
+coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e1e6fb8812f9eaa78aa8919bc99da3aa41411afd" }
+cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e1e6fb8812f9eaa78aa8919bc99da3aa41411afd" }
+cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e1e6fb8812f9eaa78aa8919bc99da3aa41411afd" }
+cranpose-coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e1e6fb8812f9eaa78aa8919bc99da3aa41411afd" }
+cranpose-liquid = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e1e6fb8812f9eaa78aa8919bc99da3aa41411afd" }
+cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e1e6fb8812f9eaa78aa8919bc99da3aa41411afd" }
 env_logger = "0.11"
 libc = "0.2"
 log = "0.4"
@@ -45,9 +45,9 @@ required-features = ["desktop", "renderer-wgpu", "robot"]
 # Cranpose builds its forks of upstream crates from its own repository; a
 # commit of Cranpose that is not on crates.io needs them from the same commit.
 [patch.crates-io]
-cranpose-services = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
-cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
-cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
+cranpose-services = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e1e6fb8812f9eaa78aa8919bc99da3aa41411afd" }
+cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e1e6fb8812f9eaa78aa8919bc99da3aa41411afd" }
+cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e1e6fb8812f9eaa78aa8919bc99da3aa41411afd" }
 
 [profile.release]
 codegen-units = 1

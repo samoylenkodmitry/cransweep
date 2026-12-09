@@ -25,18 +25,6 @@ pub const TITLE: &str = "Cransweep";
 pub const APPLICATION_ID: &str = "dev.cranpose.cransweep";
 pub const WINDOW: (u32, u32) = (1080, 860);
 
-/// Turns off Cranpose's pipeline disk cache. In the headless robot runs at
-/// Cranpose f5a7b54 on macOS 27 its writer thread crashed in
-/// `dispatch_retain` on the Metal binary archive queue a few seconds after
-/// launch; the window app was not tested with the cache on. Without the
-/// cache each launch compiles its pipelines again.
-/// Call it first in `main`, before any thread starts.
-pub fn avoid_pipeline_cache_crash() {
-    // SAFETY: called at the start of `main`, while no other thread runs and
-    // reads the environment.
-    unsafe { std::env::set_var("CRANPOSE_PIPELINE_DISK_CACHE", "0") };
-}
-
 /// Adds the folders of rustup, Homebrew and uv to PATH. An app opened from
 /// Finder gets only the system folders, and the rules run these tools.
 /// Call it first in `main`, before any thread starts.

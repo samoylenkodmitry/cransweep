@@ -104,7 +104,6 @@ fn check(robot: &Robot) -> Result<(), String> {
 }
 
 fn main() -> anyhow::Result<()> {
-    cransweep::avoid_pipeline_cache_crash();
     // The robot keeps its scans out of the person's history.
     let history = std::env::temp_dir().join("cransweep-robot-history.json");
     // SAFETY: no other thread runs yet.
