@@ -1,8 +1,9 @@
 name: Release
 
 # A vMAJOR.MINOR.PATCH tag builds the Mac app of that commit and publishes it as a GitHub release.
-# A manual run, or a pull request that changes the release setup, builds the app and publishes
-# nothing. Every run builds on GitHub's runners.
+# A manual run builds, signs and notarizes the app the same way and publishes nothing. A pull
+# request that changes the release setup builds an app with an ad-hoc signature. Every run builds
+# on GitHub's runners.
 on:
   push:
     tags:
@@ -31,8 +32,8 @@ jobs:
       signed: ${{ steps.build.outputs.signed }}
       version: ${{ steps.version.outputs.version }}
     env:
-      # Only a tag run signs and notarizes, and only when the owner added the secrets
-      SIGN: ${{ github.event_name == 'push' && secrets.CRANSWEEP_MACOS_DEVID_P12_BASE64 != '' && secrets.CRANSWEEP_ASC_API_KEY_P8_BASE64 != '' }}
+      # A tag run or a manual run signs and notarizes, when the owner added the secrets
+      SIGN: ${{ github.event_name != 'pull_request' && secrets.CRANSWEEP_MACOS_DEVID_P12_BASE64 != '' && secrets.CRANSWEEP_ASC_API_KEY_P8_BASE64 != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -87,6 +88,11 @@ jobs:
           mount="$RUNNER_TEMP/cransweep-mount"
           hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg"
           codesign --verify --strict --verbose=2 "$mount/Cransweep.app"
+          if [ "$SIGN" = true ]; then
+            codesign --display --verbose=2 "$mount/Cransweep.app" 2>&1 | grep -E 'Authority=Developer ID Application|flags=.*runtime'
+            xcrun stapler validate "$mount/Cransweep.app"
+            spctl --assess --type execute --verbose=2 "$mount/Cransweep.app"
+          fi
           plutil -extract CFBundleShortVersionString raw "$mount/Cransweep.app/Contents/Info.plist" | grep -Fx "$CRANSWEEP_VERSION"
           # The text scan of an empty home folder proves that the binary starts
           empty_home="$RUNNER_TEMP/empty-home"

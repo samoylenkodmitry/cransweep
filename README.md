@@ -62,9 +62,9 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The Release workflow builds the disk image on a GitHub Mac runner and publishes it as a GitHub release. A tag that differs from the version in `Cargo.toml` fails the run. A manual run of the workflow builds the disk image and publishes nothing.
+The Release workflow builds the disk image on a GitHub Mac runner and publishes it as a GitHub release. A tag that differs from the version in `Cargo.toml` fails the run. A manual run of the workflow builds, signs and notarizes the disk image the same way and publishes nothing.
 
-The workflow signs and notarizes the app when the repository has these secrets: `CRANSWEEP_MACOS_DEVID_P12_BASE64`, `CRANSWEEP_MACOS_DEVID_P12_PASSWORD`, `CRANSWEEP_ASC_API_KEY_P8_BASE64`, `CRANSWEEP_ASC_API_KEY_ID` and `CRANSWEEP_ASC_API_ISSUER_ID`. Without them the app gets an ad-hoc signature.
+The workflow signs, notarizes and staples the app when the repository has these secrets: `CRANSWEEP_MACOS_DEVID_P12_BASE64`, `CRANSWEEP_MACOS_DEVID_P12_PASSWORD`, `CRANSWEEP_ASC_API_KEY_P8_BASE64`, `CRANSWEEP_ASC_API_KEY_ID` and `CRANSWEEP_ASC_API_ISSUER_ID`. Without them the app gets an ad-hoc signature.
 
 ## License
 
