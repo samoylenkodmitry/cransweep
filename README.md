@@ -12,6 +12,7 @@ Each kind of trash has a rule in `src/rules.rs`:
 | CI caches | `~/ci-cache/*/*` and `~/actions-runner/*/_work` | a `Runner.Worker` process runs |
 | Browser code-sign copies | the copies of Chrome, Brave, Teams and Edge that macOS makes under `/var/folders/.../X` | the copy is newer than the running app |
 | App caches | the folders of `~/Library/Caches`, larger than 100 MB, without `com.apple.*` | its app runs, or it changed in the last 10 minutes |
+| Metal archive folders | the `gpuarchiver-*` folders that macOS makes under `/var/folders/.../C/com.apple.gpuarchiver`, one for each Metal binary archive of a process | it changed in the last day |
 | Package manager caches | the caches of uv, npm, bun and Homebrew | the tool runs |
 | Cargo downloads | `~/.cargo/git/checkouts`, `~/.cargo/registry/src` and `cache` | Cargo or rustc runs |
 | Old Gradle versions | Gradle caches and distributions other than the two newest versions | a daemon of the version runs |

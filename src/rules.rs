@@ -125,6 +125,18 @@ pub const RULES: &[Rule] = &[
         find: app_caches,
     },
     Rule {
+        id: "metal-archives",
+        title: "Metal archive folders",
+        category: Category::Caches,
+        icon: icons::LAYERS,
+        about: "macOS makes one folder for each Metal binary archive that a process opens. \
+                Apps and tests that draw with the GPU leave a new folder at each launch. \
+                Folders changed in the last day stay.",
+        fresh_for: None,
+        min_bytes: MB,
+        find: metal_archives,
+    },
+    Rule {
         id: "package-caches",
         title: "Package manager caches",
         category: Category::Caches,
@@ -525,6 +537,61 @@ fn plist_version(plist: &Path) -> Option<String> {
 // ---- App caches ----------------------------------------------------------
 
 // Cache folders of vendors that keep one folder per app inside.
+const METAL_ARCHIVES_KEEP: Duration = Duration::from_secs(24 * 3_600);
+
+fn metal_archives(env: &Env) -> Vec<Item> {
+    let Some(cache) = output("getconf", &["DARWIN_USER_CACHE_DIR"]) else {
+        return Vec::new();
+    };
+    let root = Path::new(cache.trim()).join("com.apple.gpuarchiver");
+    let (stale, kept) = stale_archives(&root, env.now);
+    if stale.is_empty() {
+        return Vec::new();
+    }
+    let label = format!("{} archive folders", stale.len());
+    vec![
+        Item::new(
+            "metal-archives",
+            "gpuarchiver",
+            label,
+            Action::Remove(stale),
+        )
+        .with_detail(tilde(&root))
+        .with_note(format!("{kept} folders changed in the last day stay.")),
+    ]
+}
+
+// The `gpuarchiver-*` folders under `root` that did not change in the last
+// day, and the count of the folders that did. No process keeps these folders
+// open, so their age is the only sign of use.
+fn stale_archives(root: &Path, now: SystemTime) -> (Vec<PathBuf>, usize) {
+    let mut stale = Vec::new();
+    let mut kept = 0;
+    for folder in subdirs(root) {
+        if !name(&folder).starts_with("gpuarchiver-") {
+            continue;
+        }
+        let changed = [folder.clone(), folder.join("PersistentState")]
+            .iter()
+            .filter_map(|path| {
+                fs::symlink_metadata(path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+            })
+            .max();
+        let old = changed.is_some_and(|changed| {
+            now.duration_since(changed)
+                .is_ok_and(|age| age >= METAL_ARCHIVES_KEEP)
+        });
+        if old {
+            stale.push(folder);
+        } else {
+            kept += 1;
+        }
+    }
+    (stale, kept)
+}
+
 const VENDOR_CACHES: &[&str] = &["Google", "JetBrains", "BraveSoftware", "Mozilla"];
 // Caches that another rule owns or macOS keeps.
 // ms-playwright holds the browsers Playwright installed, which do not come
@@ -987,6 +1054,27 @@ fn avd_images(env: &Env) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metal_archives_keep_the_last_day() {
+        let root = std::env::temp_dir().join(format!("cransweep-metal-{}", std::process::id()));
+        for folder in ["gpuarchiver-0001", "gpuarchiver-0002", "other"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let now = SystemTime::now();
+        let (stale, kept) = stale_archives(&root, now);
+        assert!(stale.is_empty());
+        assert_eq!(kept, 2);
+        let later = now + METAL_ARCHIVES_KEEP + Duration::from_secs(60);
+        let (mut stale, kept) = stale_archives(&root, later);
+        stale.sort();
+        assert_eq!(
+            stale,
+            vec![root.join("gpuarchiver-0001"), root.join("gpuarchiver-0002")]
+        );
+        assert_eq!(kept, 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn plist_version_reads_the_short_version() {
