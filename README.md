@@ -1,4 +1,5 @@
 # Cransweep
+<img width="1041" height="1986" alt="image" src="https://github.com/user-attachments/assets/1b184be0-9730-4738-b91b-0fef366baa05" />
 
 Cransweep finds the disk trash that comes back on a Mac and deletes it when you ask. The window is written with [Cranpose](https://github.com/samoylenkodmitry/Cranpose) and its Liquid components.
 
