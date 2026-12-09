@@ -1,0 +1,857 @@
+//! The window: a summary of the disk, a chip per category and a card per
+//! rule. A card lists its items with a tick box each, shows its size over
+//! the last scans and deletes the ticked items after a confirmation.
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use cranpose::prelude::*;
+use cranpose_core::{LaunchedEffect, remember};
+use cranpose_coroflow::{Handle, StateFlowCollect, rememberHandle};
+use cranpose_liquid::prelude::*;
+use cranpose_ui::widgets::{FlowRow, FlowSpec, Icon};
+
+use crate::fsutil::{ago, bytes};
+use crate::history::Sample;
+use crate::icons;
+use crate::model::{Category, Item};
+use crate::rules::{RULES, Rule};
+use crate::store::{AppState, Store};
+
+const ACCENT: Color = Color::from_rgb_u8(255, 107, 53);
+
+#[composable]
+pub fn App() {
+    LiquidTheme(
+        LiquidThemeSpec::system_with_accent(SchemeMode::Auto, ACCENT),
+        Screen,
+    );
+}
+
+fn tint(category: Category) -> Color {
+    match category {
+        Category::Builds => Color::from_rgb_u8(255, 159, 10),
+        Category::Caches => Color::from_rgb_u8(10, 132, 255),
+        Category::Agents => Color::from_rgb_u8(191, 90, 242),
+        Category::Ci => Color::from_rgb_u8(64, 200, 224),
+        Category::Xcode => Color::from_rgb_u8(94, 92, 230),
+        Category::Android => Color::from_rgb_u8(61, 220, 132),
+        Category::Toolchains => Color::from_rgb_u8(255, 69, 58),
+        Category::Browsers => Color::from_rgb_u8(255, 55, 95),
+    }
+}
+
+fn items_text(count: usize) -> String {
+    if count == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{count} items")
+    }
+}
+
+fn colored(style: &TextStyle, color: Color) -> TextStyle {
+    let mut style = style.clone();
+    style.span_style.color = Some(color);
+    style
+}
+
+#[composable]
+fn Screen() {
+    let store = rememberHandle(|| Arc::new(Store::new()));
+    LaunchedEffect((), move |_| async move {
+        store.get().scan();
+    });
+    let state = Rc::new(store.get().state().collectAsStateWithLifecycle().get());
+    let filter = rememberMutableStateOf(|| None::<Category>);
+    let open = rememberMutableStateOf(BTreeSet::<&'static str>::new);
+    let confirm = rememberMutableStateOf(|| None::<&'static str>);
+    let scroll = remember(|| ScrollState::new(0.0)).with(|scroll| *scroll);
+    let colors = liquid_colors();
+    let dialog_state = Rc::clone(&state);
+    Box(
+        Modifier::empty()
+            .fill_max_size()
+            .background(colors.background),
+        BoxSpec::default(),
+        move || {
+            let state = Rc::clone(&state);
+            Column(
+                Modifier::empty()
+                    .fill_max_size()
+                    .vertical_scroll(scroll, false)
+                    .padding_symmetric(28.0, 24.0),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(18.0)),
+                move || {
+                    Header(store, Rc::clone(&state));
+                    if let Some(message) = state.message.clone() {
+                        Banner(store, message);
+                    }
+                    Stats(Rc::clone(&state));
+                    Filters(filter, Rc::clone(&state));
+                    for rule in RULES {
+                        if filter.get().is_some_and(|only| only != rule.category) {
+                            continue;
+                        }
+                        let found = state.found.get(rule.id);
+                        let empty = found.is_some_and(|found| found.done && found.items.is_empty());
+                        if empty && filter.get().is_none() {
+                            continue;
+                        }
+                        RuleCard(store, rule, Rc::clone(&state), open, confirm);
+                    }
+                    Text(
+                        "Cransweep deletes only what a card lists and only after you confirm. \
+                         Items in use wait for the next scan.",
+                        Modifier::empty().padding_symmetric(4.0, 8.0),
+                        colored(
+                            &liquid_typography().caption1,
+                            liquid_colors().tertiary_label,
+                        ),
+                    );
+                },
+            );
+            if let Some(rule_id) = confirm.get() {
+                ConfirmNuke(store, rule_id, Rc::clone(&dialog_state), confirm);
+            }
+        },
+    );
+}
+
+#[composable]
+fn Header(store: Handle<Arc<Store>>, state: Rc<AppState>) {
+    let colors = liquid_colors();
+    let scanning = state.scanning;
+    let scanned_at = state.scanned_at;
+    Row(
+        Modifier::empty().fill_max_width(),
+        RowSpec::default()
+            .vertical_alignment(VerticalAlignment::CenterVertically)
+            .horizontal_arrangement(LinearArrangement::SpacedBy(16.0)),
+        move || {
+            Box(
+                Modifier::empty()
+                    .size_points(56.0, 56.0)
+                    .rounded_corners(16.0)
+                    .background(ACCENT),
+                BoxSpec::default().content_alignment(Alignment::CENTER),
+                || {
+                    Icon(icons::BROOM, None, 32.0, Color::WHITE);
+                },
+            );
+            Column(
+                Modifier::empty().weight(1.0),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(2.0)),
+                move || {
+                    Text(
+                        "Cransweep",
+                        Modifier::empty(),
+                        colored(&liquid_typography().title1, colors.label),
+                    );
+                    let line = match (scanning, scanned_at) {
+                        (true, _) => "Scanning the disk…".to_owned(),
+                        (false, Some(at)) => {
+                            format!("Last scan {}", ago(SystemTime::now(), at))
+                        }
+                        (false, None) => "Not scanned yet".to_owned(),
+                    };
+                    Text(
+                        format!("The trash that comes back on this Mac. {line}."),
+                        Modifier::empty(),
+                        colored(&liquid_typography().subheadline, colors.secondary_label),
+                    );
+                },
+            );
+            if scanning {
+                LiquidActivityIndicator(
+                    Modifier::empty(),
+                    LiquidActivityIndicatorSize::Medium,
+                    None,
+                );
+            }
+            GlassButton(
+                Modifier::empty(),
+                GlassButtonSpec::prominent(),
+                move || store.get().scan(),
+                move || {
+                    Row(
+                        Modifier::empty(),
+                        RowSpec::default()
+                            .vertical_alignment(VerticalAlignment::CenterVertically)
+                            .horizontal_arrangement(LinearArrangement::SpacedBy(8.0)),
+                        || {
+                            Icon(icons::REFRESH, None, 18.0, Color::WHITE);
+                            GlassButtonLabel("Scan".into(), GlassButtonSpec::prominent());
+                        },
+                    );
+                },
+            );
+        },
+    );
+}
+
+#[composable]
+fn Banner(store: Handle<Arc<Store>>, message: String) {
+    let colors = liquid_colors();
+    Card(Modifier::empty().fill_max_width(), move || {
+        let message = message.clone();
+        Row(
+            Modifier::empty().fill_max_width().padding(14.0),
+            RowSpec::default()
+                .vertical_alignment(VerticalAlignment::CenterVertically)
+                .horizontal_arrangement(LinearArrangement::SpacedBy(12.0)),
+            move || {
+                Icon(icons::CHECK_CIRCLE, None, 22.0, colors.success);
+                Text(
+                    message.clone(),
+                    Modifier::empty().weight(1.0),
+                    colored(&liquid_typography().callout, colors.label),
+                );
+                GlassIconButton(
+                    Modifier::empty(),
+                    GlassButtonSpec::plain(),
+                    32.0,
+                    move || store.get().dismiss_message(),
+                    icons_close(),
+                );
+            },
+        );
+    });
+}
+
+fn icons_close() -> &'static str {
+    cranpose_liquid::icons::CLOSE
+}
+
+#[composable]
+fn Stats(state: Rc<AppState>) {
+    let reclaimable = state.reclaimable();
+    let disk = state.disk;
+    let freed = state.history.freed_total;
+    Row(
+        Modifier::empty().fill_max_width(),
+        RowSpec::default().horizontal_arrangement(LinearArrangement::SpacedBy(14.0)),
+        move || {
+            StatTile(
+                icons::FLAME,
+                ACCENT,
+                bytes(reclaimable),
+                "ready to delete".to_owned(),
+                None,
+            );
+            let used = if disk.total == 0 {
+                0.0
+            } else {
+                1.0 - disk.free as f32 / disk.total as f32
+            };
+            StatTile(
+                icons::DISK,
+                Color::from_rgb_u8(10, 132, 255),
+                bytes(disk.free),
+                format!("free of {}", bytes(disk.total)),
+                Some(used),
+            );
+            StatTile(
+                icons::HISTORY,
+                Color::from_rgb_u8(48, 209, 88),
+                bytes(freed),
+                "deleted with Cransweep".to_owned(),
+                None,
+            );
+        },
+    );
+}
+
+#[composable]
+fn StatTile(icon: &'static str, color: Color, value: String, caption: String, fill: Option<f32>) {
+    let colors = liquid_colors();
+    Card(Modifier::empty().weight(1.0), move || {
+        let value = value.clone();
+        let caption = caption.clone();
+        Column(
+            Modifier::empty().fill_max_width().padding(16.0),
+            ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(6.0)),
+            move || {
+                let value = value.clone();
+                Row(
+                    Modifier::empty(),
+                    RowSpec::default()
+                        .vertical_alignment(VerticalAlignment::CenterVertically)
+                        .horizontal_arrangement(LinearArrangement::SpacedBy(8.0)),
+                    move || {
+                        Badge(icon, color, 28.0);
+                        Text(
+                            value.clone(),
+                            Modifier::empty(),
+                            colored(&liquid_typography().title2, colors.label),
+                        );
+                    },
+                );
+                Text(
+                    caption.clone(),
+                    Modifier::empty(),
+                    colored(&liquid_typography().footnote, colors.secondary_label),
+                );
+                if let Some(fill) = fill {
+                    LiquidLinearProgressIndicator(Modifier::empty().fill_max_width(), fill);
+                }
+            },
+        );
+    });
+}
+
+// An icon on a rounded square of its own color.
+#[composable]
+fn Badge(icon: &'static str, color: Color, side: f32) {
+    Box(
+        Modifier::empty()
+            .size_points(side, side)
+            .rounded_corners(side * 0.28)
+            .background(color.with_alpha(0.18)),
+        BoxSpec::default().content_alignment(Alignment::CENTER),
+        move || {
+            Icon(icon, None, side * 0.6, color);
+        },
+    );
+}
+
+#[composable]
+fn Filters(filter: MutableState<Option<Category>>, state: Rc<AppState>) {
+    FlowRow(
+        Modifier::empty().fill_max_width(),
+        FlowSpec::new()
+            .main_axis_spacing(8.0)
+            .cross_axis_spacing(8.0),
+        move || {
+            LiquidChip(
+                Modifier::empty(),
+                filter.get().is_none(),
+                move || filter.set(None),
+                "All".into(),
+            );
+            for category in Category::ALL {
+                let size: u64 = RULES
+                    .iter()
+                    .filter(|rule| rule.category == category)
+                    .map(|rule| state.rule_bytes(rule.id))
+                    .sum();
+                let label = if size > 0 {
+                    format!("{}  {}", category.title(), bytes(size))
+                } else {
+                    category.title().to_owned()
+                };
+                LiquidChip(
+                    Modifier::empty(),
+                    filter.get() == Some(category),
+                    move || filter.set(Some(category)),
+                    label.into(),
+                );
+            }
+        },
+    );
+}
+
+#[composable]
+fn RuleCard(
+    store: Handle<Arc<Store>>,
+    rule: &'static Rule,
+    state: Rc<AppState>,
+    open: MutableState<BTreeSet<&'static str>>,
+    confirm: MutableState<Option<&'static str>>,
+) {
+    let color = tint(rule.category);
+    let found = state.found.get(rule.id).cloned().unwrap_or_default();
+    let total: u64 = found.items.iter().map(|item| item.bytes).sum();
+    let summary = Summary {
+        total,
+        count: found.items.len(),
+        busy: found
+            .items
+            .iter()
+            .filter(|item| item.busy.is_some())
+            .count(),
+        done: found.done,
+        nuking: state.nuking == Some(rule.id),
+        chosen: state.chosen(rule.id).len(),
+        chosen_bytes: state.chosen_bytes(rule.id),
+    };
+    let expanded = open.get().contains(rule.id);
+    let history = state.history.rule(rule.id).cloned().unwrap_or_default();
+    let scans: Vec<u64> = history.scans.iter().map(|sample| sample.bytes).collect();
+    let last_nuke = history
+        .nukes
+        .last()
+        .copied()
+        .zip(history.left.last().copied());
+    let items = Rc::new(found.items);
+    let unticked = Rc::new(state.unticked.clone());
+    Card(Modifier::empty().fill_max_width(), move || {
+        let items = Rc::clone(&items);
+        let unticked = Rc::clone(&unticked);
+        let scans = scans.clone();
+        Column(
+            Modifier::empty().fill_max_width().padding(18.0),
+            ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(12.0)),
+            move || {
+                RuleHeader(rule, color, scans.clone(), summary, confirm);
+                if let Some((last, left)) = last_nuke {
+                    CameBack(last, left, summary.total);
+                }
+                if !items.is_empty() {
+                    Disclosure(store, rule, open, expanded, items.len());
+                }
+                if expanded {
+                    ItemList(store, Rc::clone(&items), Rc::clone(&unticked), color);
+                }
+            },
+        );
+    });
+}
+
+// The numbers a rule card shows in its header.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Summary {
+    total: u64,
+    count: usize,
+    busy: usize,
+    done: bool,
+    nuking: bool,
+    chosen: usize,
+    chosen_bytes: u64,
+}
+
+#[composable]
+fn RuleHeader(
+    rule: &'static Rule,
+    color: Color,
+    scans: Vec<u64>,
+    summary: Summary,
+    confirm: MutableState<Option<&'static str>>,
+) {
+    Row(
+        Modifier::empty().fill_max_width(),
+        RowSpec::default()
+            .vertical_alignment(VerticalAlignment::CenterVertically)
+            .horizontal_arrangement(LinearArrangement::SpacedBy(14.0)),
+        move || {
+            Badge(rule.icon, color, 44.0);
+            RuleTitle(rule);
+            Sparkline(scans.clone(), color);
+            RuleSize(summary);
+            if summary.nuking {
+                LiquidActivityIndicator(
+                    Modifier::empty(),
+                    LiquidActivityIndicatorSize::Medium,
+                    Some(color),
+                );
+            } else {
+                let all_busy = summary.count > 0 && summary.busy == summary.count;
+                NukeButton(summary.chosen, summary.chosen_bytes, all_busy, move || {
+                    confirm.set(Some(rule.id))
+                });
+            }
+        },
+    );
+}
+
+#[composable]
+fn RuleTitle(rule: &'static Rule) {
+    Column(
+        Modifier::empty().weight(1.0),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(3.0)),
+        move || {
+            let colors = liquid_colors();
+            Text(
+                rule.title,
+                Modifier::empty(),
+                colored(&liquid_typography().headline, colors.label),
+            );
+            Text(
+                rule.about,
+                Modifier::empty(),
+                colored(&liquid_typography().footnote, colors.secondary_label),
+            );
+        },
+    );
+}
+
+#[composable]
+fn RuleSize(summary: Summary) {
+    Column(
+        Modifier::empty().width_in(110.0, 160.0),
+        ColumnSpec::default()
+            .horizontal_alignment(HorizontalAlignment::End)
+            .vertical_arrangement(LinearArrangement::SpacedBy(2.0)),
+        move || {
+            let colors = liquid_colors();
+            let size = if summary.done || summary.total > 0 {
+                bytes(summary.total)
+            } else {
+                "…".to_owned()
+            };
+            Text(
+                size,
+                Modifier::empty(),
+                colored(&liquid_typography().title3, colors.label),
+            );
+            let count = summary.count;
+            let line = if summary.busy > 0 {
+                format!("{}, {} in use", items_text(count), summary.busy)
+            } else {
+                items_text(count)
+            };
+            Text(
+                line,
+                Modifier::empty(),
+                colored(&liquid_typography().caption1, colors.secondary_label),
+            );
+        },
+    );
+}
+
+#[composable]
+fn CameBack(last: Sample, left: Sample, now_bytes: u64) {
+    Row(
+        Modifier::empty().fill_max_width(),
+        RowSpec::default()
+            .vertical_alignment(VerticalAlignment::CenterVertically)
+            .horizontal_arrangement(LinearArrangement::SpacedBy(8.0)),
+        move || {
+            let colors = liquid_colors();
+            Icon(icons::HISTORY, None, 16.0, colors.secondary_label);
+            let when = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(last.at);
+            Text(
+                format!(
+                    "Deleted {} {}. It grew by {} since then.",
+                    bytes(last.bytes),
+                    ago(SystemTime::now(), when),
+                    bytes(now_bytes.saturating_sub(left.bytes))
+                ),
+                Modifier::empty(),
+                colored(&liquid_typography().caption1, colors.secondary_label),
+            );
+        },
+    );
+}
+
+#[composable]
+fn ItemList(
+    store: Handle<Arc<Store>>,
+    items: Rc<Vec<Item>>,
+    unticked: Rc<BTreeSet<String>>,
+    color: Color,
+) {
+    Column(
+        Modifier::empty().fill_max_width(),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(4.0)),
+        move || {
+            for item in items.iter().take(SHOWN_ITEMS) {
+                let ticked = item.busy.is_none() && !unticked.contains(&item.id);
+                ItemRow(store, item.clone(), ticked, color);
+            }
+            if items.len() > SHOWN_ITEMS {
+                Text(
+                    format!("{} more items are not shown.", items.len() - SHOWN_ITEMS),
+                    Modifier::empty().padding(8.0),
+                    colored(
+                        &liquid_typography().caption1,
+                        liquid_colors().tertiary_label,
+                    ),
+                );
+            }
+        },
+    );
+}
+
+const SHOWN_ITEMS: usize = 200;
+
+#[composable]
+fn NukeButton(chosen: usize, chosen_bytes: u64, all_busy: bool, on_click: impl Fn() + 'static) {
+    let enabled = chosen > 0;
+    let spec = if enabled {
+        GlassButtonSpec::destructive()
+    } else {
+        GlassButtonSpec::plain()
+    };
+    let on_click = Rc::new(on_click);
+    let label_spec = spec.clone();
+    GlassButton(
+        Modifier::empty(),
+        spec,
+        move || {
+            if enabled {
+                on_click();
+            }
+        },
+        move || {
+            let label = if enabled {
+                format!("Nuke {}", bytes(chosen_bytes))
+            } else if all_busy {
+                "All in use".to_owned()
+            } else {
+                "Nothing to nuke".to_owned()
+            };
+            let spec = label_spec.clone();
+            Row(
+                Modifier::empty(),
+                RowSpec::default()
+                    .vertical_alignment(VerticalAlignment::CenterVertically)
+                    .horizontal_arrangement(LinearArrangement::SpacedBy(6.0)),
+                move || {
+                    if enabled {
+                        Icon(
+                            icons::FLAME,
+                            None,
+                            16.0,
+                            spec.content_color(&liquid_colors()),
+                        );
+                    }
+                    GlassButtonLabel(label.clone().into(), spec.clone());
+                },
+            );
+        },
+    );
+}
+
+#[composable]
+fn Disclosure(
+    store: Handle<Arc<Store>>,
+    rule: &'static Rule,
+    open: MutableState<BTreeSet<&'static str>>,
+    expanded: bool,
+    count: usize,
+) {
+    let colors = liquid_colors();
+    Row(
+        Modifier::empty()
+            .fill_max_width()
+            .rounded_corners(10.0)
+            .clickable(move |_| {
+                let mut next = open.get();
+                if !next.remove(rule.id) {
+                    next.insert(rule.id);
+                }
+                open.set(next);
+            })
+            .padding_symmetric(6.0, 6.0),
+        RowSpec::default()
+            .vertical_alignment(VerticalAlignment::CenterVertically)
+            .horizontal_arrangement(LinearArrangement::SpacedBy(6.0)),
+        move || {
+            let chevron = if expanded {
+                cranpose_liquid::icons::CHEVRON_UP
+            } else {
+                cranpose_liquid::icons::CHEVRON_DOWN
+            };
+            Icon(chevron, None, 18.0, colors.accent);
+            let label = if expanded {
+                "Hide the items".to_owned()
+            } else {
+                format!("Show {}", items_text(count))
+            };
+            Text(
+                label,
+                Modifier::empty().weight(1.0),
+                colored(&liquid_typography().subheadline, colors.accent),
+            );
+            if expanded {
+                TextAction("Tick all", move || store.get().tick_all(rule.id, true));
+                TextAction("Untick all", move || store.get().tick_all(rule.id, false));
+            }
+        },
+    );
+}
+
+// A small text that runs `on_click`.
+#[composable]
+fn TextAction(label: &'static str, on_click: impl Fn() + 'static) {
+    let colors = liquid_colors();
+    Text(
+        label,
+        Modifier::empty()
+            .rounded_corners(8.0)
+            .clickable(move |_| on_click())
+            .padding_symmetric(8.0, 4.0),
+        colored(&liquid_typography().subheadline, colors.accent),
+    );
+}
+
+/// The app icon: the broom on an orange rounded square, drawn at `side`
+/// points. The icon robot renders it into assets/icon.png.
+#[composable]
+pub fn AppIconArt(side: f32) {
+    let corner = side * 0.225;
+    Box(
+        Modifier::empty().size_points(side, side),
+        BoxSpec::default().content_alignment(Alignment::CENTER),
+        move || {
+            Canvas(Modifier::empty().size_points(side, side), move |draw| {
+                let size = draw.size();
+                draw.draw_round_rect(
+                    Brush::linear_gradient_range(
+                        vec![
+                            Color::from_rgb_u8(255, 149, 64),
+                            Color::from_rgb_u8(240, 68, 56),
+                        ],
+                        Point::new(0.0, 0.0),
+                        Point::new(size.width, size.height),
+                    ),
+                    CornerRadii::uniform(corner),
+                );
+            });
+            Icon(icons::BROOM, None, side * 0.58, Color::WHITE);
+        },
+    );
+}
+
+#[composable]
+fn ItemRow(store: Handle<Arc<Store>>, item: Item, ticked: bool, color: Color) {
+    let colors = liquid_colors();
+    let id = item.id.clone();
+    let now = SystemTime::now();
+    Row(
+        Modifier::empty()
+            .fill_max_width()
+            .rounded_corners(10.0)
+            .background(colors.secondary_fill.with_alpha(0.35))
+            .padding_symmetric(12.0, 8.0),
+        RowSpec::default()
+            .vertical_alignment(VerticalAlignment::CenterVertically)
+            .horizontal_arrangement(LinearArrangement::SpacedBy(12.0)),
+        move || {
+            let id = id.clone();
+            if item.busy.is_some() {
+                Box(
+                    Modifier::empty().size_points(24.0, 24.0),
+                    BoxSpec::default().content_alignment(Alignment::CENTER),
+                    || {
+                        Icon(icons::WARNING, None, 18.0, liquid_colors().warning);
+                    },
+                );
+            } else {
+                LiquidCheckbox(Modifier::empty(), ticked, move |_| store.get().toggle(&id));
+            }
+            let item = item.clone();
+            Column(
+                Modifier::empty().weight(1.0),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(1.0)),
+                move || {
+                    Text(
+                        item.label.clone(),
+                        Modifier::empty(),
+                        colored(&liquid_typography().callout, colors.label),
+                    );
+                    if !item.detail.is_empty() {
+                        Text(
+                            item.detail.clone(),
+                            Modifier::empty(),
+                            colored(&liquid_typography().caption2, colors.tertiary_label),
+                        );
+                    }
+                    if let Some(note) = item.note.clone() {
+                        Text(
+                            note,
+                            Modifier::empty(),
+                            colored(&liquid_typography().caption1, colors.secondary_label),
+                        );
+                    }
+                    if let Some(busy) = item.busy.clone() {
+                        Text(
+                            format!("In use: {busy}"),
+                            Modifier::empty(),
+                            colored(&liquid_typography().caption1, colors.warning),
+                        );
+                    }
+                },
+            );
+            if let Some(newest) = item.newest {
+                Text(
+                    ago(now, newest),
+                    Modifier::empty(),
+                    colored(&liquid_typography().caption1, colors.tertiary_label),
+                );
+            }
+            Text(
+                bytes(item.bytes),
+                Modifier::empty().width_in(70.0, 120.0),
+                colored(
+                    &liquid_typography().callout,
+                    if ticked {
+                        color
+                    } else {
+                        colors.secondary_label
+                    },
+                ),
+            );
+        },
+    );
+}
+
+// The rule's size at its last scans, as bars.
+#[composable]
+fn Sparkline(samples: Vec<u64>, color: Color) {
+    let samples: Vec<u64> = samples.iter().rev().take(24).rev().copied().collect();
+    let faint = liquid_colors().quaternary_fill;
+    Canvas(Modifier::empty().size_points(96.0, 34.0), move |draw| {
+        let size = draw.size();
+        let slots = 24.0;
+        let gap = 2.0;
+        let width = (size.width - gap * (slots - 1.0)) / slots;
+        let max = samples.iter().copied().max().unwrap_or(0).max(1) as f32;
+        for slot in 0..24usize {
+            let x = slot as f32 * (width + gap);
+            let offset = 24usize.saturating_sub(samples.len());
+            let (height, brush) = match slot
+                .checked_sub(offset)
+                .and_then(|index| samples.get(index))
+            {
+                Some(&value) => {
+                    let share = value as f32 / max;
+                    ((size.height * share).max(2.0), Brush::solid(color))
+                }
+                None => (2.0, Brush::solid(faint)),
+            };
+            draw.draw_round_rect_at(
+                Rect {
+                    x,
+                    y: size.height - height,
+                    width,
+                    height,
+                },
+                brush,
+                CornerRadii::uniform(1.5),
+            );
+        }
+    });
+}
+
+#[composable]
+fn ConfirmNuke(
+    store: Handle<Arc<Store>>,
+    rule_id: &'static str,
+    state: Rc<AppState>,
+    confirm: MutableState<Option<&'static str>>,
+) {
+    let Some(rule) = RULES.iter().find(|rule| rule.id == rule_id) else {
+        return;
+    };
+    let count = state.chosen(rule_id).len();
+    let size = bytes(state.chosen_bytes(rule_id));
+    let title = format!("Delete {} from {}?", items_text(count), rule.title);
+    let text = format!(
+        "This deletes {size} for good, without the Trash. {}",
+        rule.about
+    );
+    LiquidAlertDialog(
+        move || confirm.set(None),
+        &title,
+        &text,
+        move |scope| {
+            scope.action("Cancel", LiquidAlertRole::Cancel, || {});
+            scope.action("Delete", LiquidAlertRole::Destructive, move || {
+                store.get().nuke(rule_id);
+            });
+        },
+    );
+}

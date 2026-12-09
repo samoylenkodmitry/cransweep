@@ -1,0 +1,54 @@
+[package]
+name = "cransweep"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0 OR MIT"
+description = "Finds the disk trash that comes back on a Mac and deletes it on request"
+publish = false
+
+[dependencies]
+coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
+cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
+cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
+cranpose-coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
+cranpose-liquid = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
+cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
+env_logger = "0.11"
+libc = "0.2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[features]
+default = ["desktop", "renderer-wgpu"]
+desktop = ["cranpose/desktop"]
+renderer-wgpu = ["cranpose/renderer-wgpu"]
+robot = ["cranpose/robot"]
+
+[[test]]
+name = "window_robot"
+path = "tests/robots/window.rs"
+harness = false
+required-features = ["desktop", "renderer-wgpu", "robot"]
+
+[[test]]
+name = "icon_robot"
+path = "tests/robots/icon.rs"
+harness = false
+required-features = ["desktop", "renderer-wgpu", "robot"]
+
+# Cranpose builds its forks of upstream crates from its own repository; a
+# commit of Cranpose that is not on crates.io needs them from the same commit.
+[patch.crates-io]
+cranpose-services = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
+cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
+cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "f5a7b54d25345749c70dca0f6e8fdbac2ffc62d7" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

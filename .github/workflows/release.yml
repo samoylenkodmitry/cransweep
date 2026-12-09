@@ -1,0 +1,144 @@
+name: Release
+
+# A vMAJOR.MINOR.PATCH tag builds the Mac app of that commit and publishes it as a GitHub release.
+# A manual run, or a pull request that changes the release setup, builds the app and publishes
+# nothing. Every run builds on GitHub's runners.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/release/**"
+      - "scripts/release-app.sh"
+      - "scripts/bundle-macos.sh"
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mac:
+    name: Mac app
+    runs-on: macos-latest
+    timeout-minutes: 60
+    outputs:
+      signed: ${{ steps.build.outputs.signed }}
+      version: ${{ steps.version.outputs.version }}
+    env:
+      # Only a tag run signs and notarizes, and only when the owner added the secrets
+      SIGN: ${{ github.event_name == 'push' && secrets.CRANSWEEP_MACOS_DEVID_P12_BASE64 != '' && secrets.CRANSWEEP_ASC_API_KEY_P8_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the toolchain of rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          cargo --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: github.event_name != 'push'
+        with:
+          cache-bin: false
+      - name: Version
+        id: version
+        run: |
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          version="$cargo_version"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            version="${GITHUB_REF_NAME#v}"
+            if [ "$version" != "$cargo_version" ]; then
+              echo "::error::The tag $GITHUB_REF_NAME does not match the version $cargo_version in Cargo.toml"
+              exit 1
+            fi
+          fi
+          echo "CRANSWEEP_VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Import the Developer ID certificate
+        if: env.SIGN == 'true'
+        env:
+          P12_BASE64: ${{ secrets.CRANSWEEP_MACOS_DEVID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.CRANSWEEP_MACOS_DEVID_P12_PASSWORD }}
+        run: bash scripts/release/macos-signing.sh prepare
+      - name: Build the disk image
+        id: build
+        env:
+          ASC_P8_BASE64: ${{ secrets.CRANSWEEP_ASC_API_KEY_P8_BASE64 }}
+          CRANSWEEP_ASC_KEY_ID: ${{ secrets.CRANSWEEP_ASC_API_KEY_ID }}
+          CRANSWEEP_ASC_ISSUER_ID: ${{ secrets.CRANSWEEP_ASC_API_ISSUER_ID }}
+        run: |
+          if [ "$SIGN" = true ]; then
+            umask 077
+            printf '%s' "$ASC_P8_BASE64" | base64 -d > "$RUNNER_TEMP/asc.p8"
+            CRANSWEEP_ASC_KEY="$RUNNER_TEMP/asc.p8" bash scripts/release-app.sh
+          else
+            bash scripts/release-app.sh --ad-hoc
+          fi
+          echo "signed=$SIGN" >> "$GITHUB_OUTPUT"
+      - name: Check the app in the disk image
+        run: |
+          dmg="target/release/cransweep-$CRANSWEEP_VERSION.dmg"
+          hdiutil verify "$dmg"
+          mount="$RUNNER_TEMP/cransweep-mount"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg"
+          codesign --verify --strict --verbose=2 "$mount/Cransweep.app"
+          plutil -extract CFBundleShortVersionString raw "$mount/Cransweep.app/Contents/Info.plist" | grep -Fx "$CRANSWEEP_VERSION"
+          # The text scan of an empty home folder proves that the binary starts
+          empty_home="$RUNNER_TEMP/empty-home"
+          mkdir -p "$empty_home"
+          HOME="$empty_home" "$mount/Cransweep.app/Contents/MacOS/Cransweep" --list
+          hdiutil detach "$mount"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cransweep-mac
+          path: target/release/cransweep-*.dmg
+          if-no-files-found: error
+          retention-days: 3
+      - name: Remove the signing material
+        if: always() && env.SIGN == 'true'
+        run: |
+          rm -f "$RUNNER_TEMP/asc.p8"
+          bash scripts/release/macos-signing.sh cleanup
+
+  publish:
+    name: Publish the release
+    if: github.event_name == 'push'
+    needs: [mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cransweep-mac
+          path: artifacts
+      - name: Write the notes
+        env:
+          SIGNED: ${{ needs.mac.outputs.signed }}
+          VERSION: ${{ needs.mac.outputs.version }}
+        run: |
+          {
+            echo "- \`cransweep-$VERSION.dmg\`: the Mac app for Apple Silicon and macOS 14 or later. Open the disk image and drag Cransweep to Applications."
+            if [ "$SIGNED" != true ]; then
+              echo
+              echo "This app has no Developer ID signature. macOS refuses it until you run once:"
+              echo
+              echo '```'
+              echo "xattr -dr com.apple.quarantine /Applications/Cransweep.app"
+              echo '```'
+            fi
+          } > notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.mac.outputs.version }}
+        run: |
+          # A draft first, so all assets are in place before GitHub announces the release
+          gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" \
+            --title "Cransweep $VERSION" --notes-file notes.md --draft --verify-tag
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
