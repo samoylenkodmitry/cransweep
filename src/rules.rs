@@ -46,6 +46,7 @@ impl Env {
 }
 
 /// One kind of trash. Two rules are the same when their ids are.
+#[derive(Clone)]
 pub struct Rule {
     pub id: &'static str,
     pub title: &'static str,
@@ -205,7 +206,25 @@ pub const RULES: &[Rule] = &[
 ];
 
 pub fn rule(id: &str) -> Option<&'static Rule> {
-    RULES.iter().find(|rule| rule.id == id)
+    active().iter().find(|rule| rule.id == id)
+}
+
+/// The rules of this run: all of them, or only those whose ids the comma
+/// separated list in `CRANSWEEP_RULES` names. The delete robot keeps the
+/// other rules, and the data they would find, out of its window.
+pub fn active() -> &'static [Rule] {
+    static ACTIVE: std::sync::OnceLock<Vec<Rule>> = std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| match std::env::var("CRANSWEEP_RULES") {
+        Ok(list) => {
+            let ids: Vec<&str> = list.split(',').map(str::trim).collect();
+            RULES
+                .iter()
+                .filter(|rule| ids.contains(&rule.id))
+                .cloned()
+                .collect()
+        }
+        Err(_) => RULES.to_vec(),
+    })
 }
 
 // ---- Build folders -------------------------------------------------------

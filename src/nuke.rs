@@ -1,6 +1,9 @@
-//! Deletes items.
+//! Deletes items. A delete goes on past an entry it can't remove: it
+//! removes all it can, then names what stayed.
 
 use std::fs;
+use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
@@ -10,80 +13,263 @@ use crate::model::{Action, Item};
 /// What a delete did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
-    /// The sizes of the items that were deleted.
+    /// The bytes that the removed files took.
     pub freed: u64,
+    /// The items that are gone in full.
     pub deleted: usize,
+    /// One line for each item that is not gone in full.
     pub errors: Vec<String>,
 }
 
+/// Where a running delete is, for the window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Progress {
+    /// The item that is being deleted, counted from 1.
+    pub item: usize,
+    pub items: usize,
+    pub label: String,
+    /// The bytes freed so far, the items before this one included.
+    pub freed: u64,
+    /// The bytes of all items, as the last scan measured them.
+    pub total: u64,
+    /// The files and folders removed so far.
+    pub entries: u64,
+}
+
 /// Deletes `items` one after another. An item that fails leaves an error
-/// and the next item still runs.
-pub fn nuke(items: &[Item]) -> Outcome {
+/// and the next item still runs. `report` hears of each removed entry.
+pub fn nuke(items: &[Item], report: &mut dyn FnMut(&Progress)) -> Outcome {
     let mut outcome = Outcome::default();
-    for item in items {
-        match run(&item.action) {
-            Ok(()) => {
-                outcome.freed += item.bytes;
-                outcome.deleted += 1;
-            }
-            Err(error) => outcome.errors.push(format!("{}: {error}", item.label)),
+    let mut progress = Progress {
+        items: items.len(),
+        total: items.iter().map(|item| item.bytes).sum(),
+        ..Progress::default()
+    };
+    for (index, item) in items.iter().enumerate() {
+        progress.item = index + 1;
+        progress.label = item.label.clone();
+        report(&progress);
+        let before = progress.freed;
+        let failures = run(&item.action, &mut progress, report);
+        if matches!(item.action, Action::Run(_)) && failures.is_empty() {
+            progress.freed += item.bytes;
         }
+        outcome.freed += progress.freed - before;
+        if failures.is_empty() {
+            outcome.deleted += 1;
+        } else {
+            outcome.errors.push(describe(&item.label, &failures));
+        }
+        report(&progress);
     }
     outcome
 }
 
-fn run(action: &Action) -> Result<(), String> {
+// One line for an item with `failures`: the first failure in full and how
+// many more there are.
+fn describe(label: &str, failures: &[String]) -> String {
+    match failures {
+        [] => format!("{label}: no error"),
+        [only] => format!("{label}: {only}"),
+        [first, rest @ ..] => format!("{label}: {first}, and {} more", rest.len()),
+    }
+}
+
+// Runs `action` and returns what failed. Every path of the action is tried.
+fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progress)) -> Vec<String> {
+    let mut failures = Vec::new();
     match action {
         Action::Remove(paths) => {
             for path in paths {
-                remove(path)?;
+                remove(path, progress, report, &mut failures);
             }
-            Ok(())
         }
         Action::RemoveWorktree { path, repos } => {
-            remove(path)?;
+            remove(path, progress, report, &mut failures);
             for repo in repos {
                 let repo = repo.to_string_lossy();
                 if fsutil::output("git", &["-C", &repo, "worktree", "prune"]).is_none() {
                     log::warn!("cransweep: git worktree prune failed in {repo}");
                 }
             }
-            Ok(())
         }
         Action::Run(command) => {
-            let (program, args) = command.split_first().ok_or("empty command")?;
-            let result = Command::new(program)
-                .args(args)
-                .output()
-                .map_err(|error| format!("{program} did not start: {error}"))?;
-            if result.status.success() {
-                Ok(())
-            } else {
-                let stderr = String::from_utf8_lossy(&result.stderr);
-                Err(format!(
-                    "{} failed: {}",
-                    command.join(" "),
-                    stderr.lines().last().unwrap_or("no message")
-                ))
+            let Some((program, args)) = command.split_first() else {
+                failures.push("empty command".to_owned());
+                return failures;
+            };
+            match Command::new(program).args(args).output() {
+                Ok(result) if result.status.success() => {}
+                Ok(result) => {
+                    let stderr = String::from_utf8_lossy(&result.stderr);
+                    failures.push(format!(
+                        "{} failed: {}",
+                        command.join(" "),
+                        stderr.lines().last().unwrap_or("no message")
+                    ));
+                }
+                Err(error) => failures.push(format!("{program} did not start: {error}")),
+            }
+        }
+    }
+    failures
+}
+
+// Deletes `root` with everything under it, after the guard below. An entry
+// that can't be removed goes into `failures` and the rest still goes. A
+// folder without write or read permission inside `root` gets it first; a
+// file locked with the user immutable flag gets unlocked.
+fn remove(
+    root: &Path,
+    progress: &mut Progress,
+    report: &mut dyn FnMut(&Progress),
+    failures: &mut Vec<String>,
+) {
+    if let Err(error) = guard(root) {
+        failures.push(error);
+        return;
+    }
+    let meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            failures.push(format!("{}: {error}", fsutil::tilde(root)));
+            return;
+        }
+    };
+    let mut removed = |meta: &fs::Metadata, progress: &mut Progress| {
+        progress.freed += meta.blocks() * 512;
+        progress.entries += 1;
+        report(progress);
+    };
+    if !meta.is_dir() {
+        match fix_and_retry(root, root, || fs::remove_file(root)) {
+            Ok(()) => removed(&meta, progress),
+            Err(error) => failures.push(format!("{}: {error}", fsutil::tilde(root))),
+        }
+        return;
+    }
+    // Folders are removed after their contents: a folder goes back on the
+    // stack, marked, before its subfolders.
+    let mut stack = vec![(root.to_path_buf(), meta, false)];
+    while let Some((dir, dir_meta, emptied)) = stack.pop() {
+        if emptied {
+            match fix_and_retry(&dir, root, || fs::remove_dir(&dir)) {
+                Ok(()) => removed(&dir_meta, progress),
+                // A folder with an entry that stayed: that entry is the error.
+                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                Err(error) => failures.push(format!("{}: {error}", fsutil::tilde(&dir))),
+            }
+            continue;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                make_writable(&dir);
+                match fs::read_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        failures.push(format!("{}: {error}", fsutil::tilde(&dir)));
+                        continue;
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                failures.push(format!("{}: {error}", fsutil::tilde(&dir)));
+                continue;
+            }
+        };
+        stack.push((dir.clone(), dir_meta, true));
+        // Cargo trusts an unpacked crate that has this marker. It goes
+        // first, so Cargo unpacks the crate again when part of it stays.
+        let marker = dir.join(CARGO_MARKER);
+        if let Ok(meta) = fs::symlink_metadata(&marker) {
+            match fix_and_retry(&marker, root, || fs::remove_file(&marker)) {
+                Ok(()) => removed(&meta, progress),
+                Err(error) => failures.push(format!("{}: {error}", fsutil::tilde(&marker))),
+            }
+        }
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    failures.push(format!("{}: {error}", fsutil::tilde(&dir)));
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if entry.file_name() == CARGO_MARKER {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push((path, meta, false));
+                continue;
+            }
+            match fix_and_retry(&path, root, || fs::remove_file(&path)) {
+                Ok(()) => removed(&meta, progress),
+                Err(error) => failures.push(format!("{}: {error}", fsutil::tilde(&path))),
             }
         }
     }
 }
 
-// Deletes `path` with everything under it, after the guard below.
-fn remove(path: &Path) -> Result<(), String> {
-    guard(path)?;
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("{}: {error}", path.display())),
+const CARGO_MARKER: &str = ".cargo-ok";
+
+// Runs `op` on `path`. When the system refuses it, the folder that holds
+// `path` gets write permission and `path` loses the user immutable flag,
+// then `op` runs once more. Folders outside `root` are never changed. An
+// entry that is already gone counts as removed.
+fn fix_and_retry(path: &Path, root: &Path, op: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    let error = match op() {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => error,
     };
-    let result = if meta.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
+    if error.kind() != io::ErrorKind::PermissionDenied {
+        return Err(error);
+    }
+    if let Some(parent) = path.parent()
+        && parent.starts_with(root)
+    {
+        make_writable(parent);
+        unlock(parent);
+    }
+    unlock(path);
+    match op() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+// Gives the owner read, write and search permission on `dir`.
+fn make_writable(dir: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && meta.is_dir()
+        && meta.permissions().mode() & 0o700 != 0o700
+    {
+        let mut permissions = meta.permissions();
+        permissions.set_mode(meta.permissions().mode() | 0o700);
+        let _ = fs::set_permissions(dir, permissions);
+    }
+}
+
+// Clears the user immutable and append-only flags of `path`, if it has one.
+fn unlock(path: &Path) {
+    const LOCKS: u32 = libc::UF_IMMUTABLE | libc::UF_APPEND;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
     };
-    result.map_err(|error| format!("{}: {error}", fsutil::tilde(path)))
+    if std::os::darwin::fs::MetadataExt::st_flags(&meta) & LOCKS == 0 {
+        return;
+    }
+    let _ = Command::new("chflags")
+        .args(["-h", "nouchg,nouappnd"])
+        .arg(path)
+        .output();
 }
 
 /// Refuses a path that is not deep inside the home folder or the per-user
@@ -175,7 +361,10 @@ mod tests {
         fs::write(folder.join("app"), b"binary").unwrap();
         let file = dir.join("cache.bin");
         fs::write(&file, b"cache").unwrap();
-        let outcome = nuke(&[item(Action::Remove(vec![dir.join("target"), file.clone()]))]);
+        let outcome = nuke(
+            &[item(Action::Remove(vec![dir.join("target"), file.clone()]))],
+            &mut |_| {},
+        );
         assert_eq!(outcome.deleted, 1, "{:?}", outcome.errors);
         assert!(!dir.join("target").exists());
         assert!(!file.exists());
@@ -205,10 +394,13 @@ mod tests {
         git(&["commit", "-q", "-m", "a"]);
         git(&["worktree", "add", "-q", tree.to_str().unwrap()]);
         assert_eq!(git(&["worktree", "list"]).lines().count(), 2);
-        let outcome = nuke(&[item(Action::RemoveWorktree {
-            path: tree.clone(),
-            repos: vec![repo.clone()],
-        })]);
+        let outcome = nuke(
+            &[item(Action::RemoveWorktree {
+                path: tree.clone(),
+                repos: vec![repo.clone()],
+            })],
+            &mut |_| {},
+        );
         assert_eq!(outcome.deleted, 1, "{:?}", outcome.errors);
         assert!(!tree.exists());
         assert_eq!(git(&["worktree", "list"]).lines().count(), 1);
@@ -217,8 +409,77 @@ mod tests {
 
     #[test]
     fn a_failed_command_is_an_error() {
-        let outcome = nuke(&[item(Action::Run(vec!["false".into()]))]);
+        let outcome = nuke(&[item(Action::Run(vec!["false".into()]))], &mut |_| {});
         assert_eq!(outcome.deleted, 0);
         assert_eq!(outcome.errors.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_path_leaves_the_other_paths_to_go() {
+        let dir = scratch("refused");
+        let first = dir.join("first");
+        let last = dir.join("last");
+        fs::create_dir_all(first.join("deep")).unwrap();
+        fs::write(first.join("deep/file"), b"first").unwrap();
+        fs::write(&last, b"last").unwrap();
+        let refused = Path::new("/private/var/folders/lk").to_path_buf();
+        let outcome = nuke(
+            &[item(Action::Remove(vec![
+                first.clone(),
+                refused,
+                last.clone(),
+            ]))],
+            &mut |_| {},
+        );
+        assert!(!first.exists(), "the path before the refused one stayed");
+        assert!(!last.exists(), "the path after the refused one stayed");
+        assert_eq!(outcome.deleted, 0);
+        assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+        assert!(
+            outcome.errors[0].contains("/private/var/folders/lk"),
+            "the error does not name the path: {:?}",
+            outcome.errors
+        );
+        assert!(outcome.freed > 0, "the removed files count as freed");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn locked_and_read_only_entries_go_too() {
+        let dir = scratch("locked");
+        let target = dir.join("target");
+        let read_only = target.join("debug/read-only");
+        fs::create_dir_all(&read_only).unwrap();
+        fs::write(read_only.join("lib.rlib"), vec![7u8; 64 * 1024]).unwrap();
+        let closed = target.join("closed");
+        fs::create_dir_all(&closed).unwrap();
+        fs::write(closed.join("hidden"), b"hidden").unwrap();
+        let locked = target.join("locked.bin");
+        fs::write(&locked, b"locked").unwrap();
+        for file in 0..50 {
+            fs::write(target.join(format!("file-{file}")), b"x").unwrap();
+        }
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        let status = Command::new("chflags")
+            .arg("uchg")
+            .arg(&locked)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut reports = 0;
+        let outcome = nuke(
+            &[item(Action::Remove(vec![target.clone()]))],
+            &mut |progress| {
+                reports += 1;
+                assert_eq!(progress.items, 1);
+            },
+        );
+        assert_eq!(outcome.errors, Vec::<String>::new());
+        assert_eq!(outcome.deleted, 1);
+        assert!(!target.exists());
+        assert!(outcome.freed >= 64 * 1024, "freed {}", outcome.freed);
+        assert!(reports > 50, "the delete reported {reports} times");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

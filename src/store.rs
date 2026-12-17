@@ -1,17 +1,19 @@
 //! The state the window shows, and the scans and deletes that change it.
-//! Scans and deletes run on threads of their own and post into a state flow.
+//! Scans and deletes wait in one queue and run one after another on a
+//! thread of their own. They post what they do into a state flow, so the
+//! window shows each step.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use coroflow::{MutableStateFlow, StateFlow};
 
 use crate::fsutil::{self, Disk};
 use crate::history::History;
 use crate::model::Item;
-use crate::nuke;
-use crate::rules::{self, Env, RULES, Rule};
+use crate::nuke::{self, Progress};
+use crate::rules::{self, Env, Rule};
 
 /// What one rule found in the last scan.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -20,14 +22,84 @@ pub struct Found {
     pub done: bool,
 }
 
+/// The step of a delete that runs now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The rule is scanned again: an item that came into use stays.
+    Checking,
+    Deleting,
+    /// The rule is scanned after the delete.
+    Measuring,
+}
+
+/// The delete that runs now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Running {
+    pub rule: &'static str,
+    pub step: Step,
+    pub progress: Progress,
+}
+
+/// What the last delete of a rule did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Done {
+    /// The items the person asked to delete.
+    pub asked: usize,
+    pub deleted: usize,
+    /// The bytes of the removed files.
+    pub freed: u64,
+    /// The items that stayed because they came into use or went away, each
+    /// with its reason.
+    pub stayed: Vec<String>,
+    /// The items that are not gone in full, each with its first error.
+    pub errors: Vec<String>,
+}
+
+impl Done {
+    pub fn ok(&self) -> bool {
+        self.stayed.is_empty() && self.errors.is_empty()
+    }
+
+    /// One line that says what the delete did.
+    pub fn summary(&self, title: &str) -> String {
+        let mut line = format!(
+            "{title}: deleted {} of {}, {} freed.",
+            self.deleted,
+            self.asked,
+            fsutil::bytes(self.freed)
+        );
+        if !self.stayed.is_empty() {
+            line.push_str(&format!(" {} stayed in use.", self.stayed.len()));
+        }
+        if !self.errors.is_empty() {
+            line.push_str(&format!(" {} failed.", self.errors.len()));
+        }
+        line
+    }
+}
+
+/// A line at the top of the window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub text: String,
+    /// False when something stayed or failed.
+    pub ok: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppState {
     pub found: BTreeMap<&'static str, Found>,
     pub scanning: bool,
+    /// A scan the person asked for while a delete runs.
+    pub scan_waits: bool,
     /// Items the person unticked. Every other free item is ticked.
     pub unticked: BTreeSet<String>,
-    pub nuking: Option<&'static str>,
-    pub message: Option<String>,
+    pub running: Option<Running>,
+    /// The rules whose delete waits, in the order they run.
+    pub waiting: Vec<&'static str>,
+    /// What the last delete of each rule did.
+    pub done: BTreeMap<&'static str, Done>,
+    pub message: Option<Message>,
     pub disk: Disk,
     pub history: History,
     pub scanned_at: Option<SystemTime>,
@@ -38,13 +110,25 @@ impl AppState {
         Self {
             found: BTreeMap::new(),
             scanning: false,
+            scan_waits: false,
             unticked: BTreeSet::new(),
-            nuking: None,
+            running: None,
+            waiting: Vec::new(),
+            done: BTreeMap::new(),
             message: None,
             disk: fsutil::disk(),
             history: History::load(),
             scanned_at: None,
         }
+    }
+
+    /// The rule whose delete runs now.
+    pub fn nuking(&self) -> Option<&'static str> {
+        self.running.as_ref().map(|running| running.rule)
+    }
+
+    pub fn waits(&self, rule: &str) -> bool {
+        self.waiting.contains(&rule)
     }
 
     /// The items of `rule` that a delete of the rule would delete.
@@ -67,7 +151,7 @@ impl AppState {
 
     /// All a delete of every rule would free.
     pub fn reclaimable(&self) -> u64 {
-        RULES.iter().map(|rule| self.chosen_bytes(rule.id)).sum()
+        self.found.keys().map(|rule| self.chosen_bytes(rule)).sum()
     }
 
     pub fn rule_bytes(&self, rule: &str) -> u64 {
@@ -78,15 +162,46 @@ impl AppState {
     }
 }
 
+enum Job {
+    Scan,
+    Nuke {
+        rule: &'static Rule,
+        ids: Vec<String>,
+    },
+}
+
+#[derive(Default)]
+struct Queue {
+    jobs: VecDeque<Job>,
+    /// A worker thread takes jobs from the queue.
+    working: bool,
+}
+
 pub struct Store {
     state: MutableStateFlow<AppState>,
+    rules: &'static [Rule],
+    queue: Mutex<Queue>,
 }
+
+// The window gets the progress of a delete at most this often.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 impl Store {
     pub fn new() -> Self {
+        Self::with_rules(rules::active())
+    }
+
+    /// A store that scans and deletes with `rules` only.
+    pub fn with_rules(rules: &'static [Rule]) -> Self {
         Self {
             state: MutableStateFlow::new(AppState::new()),
+            rules,
+            queue: Mutex::new(Queue::default()),
         }
+    }
+
+    pub fn rules(&self) -> &'static [Rule] {
+        self.rules
     }
 
     pub fn state(&self) -> StateFlow<AppState> {
@@ -127,43 +242,119 @@ impl Store {
         });
     }
 
-    /// Scans every rule. Each rule posts its result as soon as it is done.
+    /// Scans every rule. A scan that runs or waits already takes this
+    /// request; a delete that runs finishes first.
     pub fn scan(self: &Arc<Self>) {
-        let mut started = false;
+        let mut queue = self.lock();
+        if queue.jobs.iter().any(|job| matches!(job, Job::Scan)) || self.state.value().scanning {
+            return;
+        }
+        queue.jobs.push_back(Job::Scan);
+        let waits = queue.working;
+        self.state.update(|state| AppState {
+            scan_waits: waits,
+            ..state.clone()
+        });
+        self.start(&mut queue);
+    }
+
+    /// Deletes the ticked free items of `rule`. The delete waits in the
+    /// queue while a scan or another delete runs. Just before it runs, the
+    /// rule is scanned once more and an item that came into use since the
+    /// window showed it stays. The rule is scanned again after the delete.
+    pub fn nuke(self: &Arc<Self>, rule_id: &str) {
+        let Some(rule) = self.rules.iter().find(|rule| rule.id == rule_id) else {
+            return;
+        };
+        let ids: Vec<String> = self
+            .state
+            .value()
+            .chosen(rule.id)
+            .into_iter()
+            .map(|item| item.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut queue = self.lock();
+        let queued = queue.jobs.iter_mut().find_map(|job| match job {
+            Job::Nuke { rule: queued, ids } if queued.id == rule.id => Some(ids),
+            _ => None,
+        });
+        match queued {
+            Some(queued) => *queued = ids,
+            None => queue.jobs.push_back(Job::Nuke { rule, ids }),
+        }
         self.state.update(|state| {
-            if state.scanning || state.nuking.is_some() {
-                started = false;
-                return state.clone();
+            let mut next = state.clone();
+            if !next.waiting.contains(&rule.id) {
+                next.waiting.push(rule.id);
             }
-            started = true;
+            next
+        });
+        self.start(&mut queue);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // Starts the worker thread unless it runs already.
+    fn start(self: &Arc<Self>, queue: &mut Queue) {
+        if queue.working {
+            return;
+        }
+        queue.working = true;
+        let store = Arc::clone(self);
+        std::thread::spawn(move || store.work());
+    }
+
+    // Runs the jobs of the queue until it is empty.
+    fn work(&self) {
+        loop {
+            let job = {
+                let mut queue = self.lock();
+                match queue.jobs.pop_front() {
+                    Some(job) => job,
+                    None => {
+                        queue.working = false;
+                        return;
+                    }
+                }
+            };
+            match job {
+                Job::Scan => self.run_scan(),
+                Job::Nuke { rule, ids } => self.run_nuke(rule, &ids),
+            }
+        }
+    }
+
+    fn run_scan(&self) {
+        self.state.update(|state| {
             let mut next = state.clone();
             next.scanning = true;
+            next.scan_waits = false;
             for found in next.found.values_mut() {
                 found.done = false;
             }
             next
         });
-        if !started {
-            return;
-        }
-        let store = Arc::clone(self);
-        std::thread::spawn(move || {
-            let env = Env::read();
-            std::thread::scope(|scope| {
-                for rule in RULES {
-                    let store = &store;
-                    let env = &env;
-                    scope.spawn(move || store.post(rule, scan_rule(rule, env)));
-                }
-            });
-            store.state.update(|state| {
-                let mut next = state.clone();
-                next.scanning = false;
-                next.scanned_at = Some(SystemTime::now());
-                next.disk = fsutil::disk();
-                next.history.save();
-                next
-            });
+        let env = Env::read();
+        std::thread::scope(|scope| {
+            for rule in self.rules {
+                let env = &env;
+                scope.spawn(move || self.post(rule, scan_rule(rule, env)));
+            }
+        });
+        self.state.update(|state| {
+            let mut next = state.clone();
+            next.scanning = false;
+            next.scanned_at = Some(SystemTime::now());
+            next.disk = fsutil::disk();
+            next.history.save();
+            next
         });
     }
 
@@ -184,86 +375,100 @@ impl Store {
         });
     }
 
-    /// Deletes the ticked free items of `rule`, then scans the rule again.
-    /// The rule is scanned once more just before the delete, and an item
-    /// that came into use since the window showed it stays.
-    pub fn nuke(self: &Arc<Self>, rule_id: &'static str) {
-        let Some(rule) = rules::rule(rule_id) else {
-            return;
-        };
-        let mut ids: Vec<String> = Vec::new();
+    fn set_running(&self, rule: &'static str, step: Step, progress: &Progress) {
         self.state.update(|state| {
-            if state.nuking.is_some() || state.scanning {
-                ids.clear();
-                return state.clone();
-            }
-            ids = state
-                .chosen(rule_id)
-                .into_iter()
-                .map(|item| item.id.clone())
-                .collect();
             let mut next = state.clone();
-            if !ids.is_empty() {
-                next.nuking = Some(rule_id);
-                next.message = None;
-            }
+            next.waiting.retain(|waiting| *waiting != rule);
+            next.running = Some(Running {
+                rule,
+                step,
+                progress: progress.clone(),
+            });
             next
         });
-        if ids.is_empty() {
-            return;
+    }
+
+    fn run_nuke(&self, rule: &'static Rule, ids: &[String]) {
+        let mut progress = Progress {
+            items: ids.len(),
+            ..Progress::default()
+        };
+        self.set_running(rule.id, Step::Checking, &progress);
+        let fresh = scan_rule(rule, &Env::read());
+        let mut stayed = Vec::new();
+        for id in ids {
+            match fresh.iter().find(|item| &item.id == id) {
+                Some(Item {
+                    label,
+                    busy: Some(busy),
+                    ..
+                }) => stayed.push(format!("{label}: {busy}")),
+                Some(_) => {}
+                None => stayed.push(format!(
+                    "{}: went away",
+                    id.split_once(':').map_or(id.as_str(), |(_, path)| path)
+                )),
+            }
         }
-        let store = Arc::clone(self);
-        std::thread::spawn(move || {
-            let fresh = scan_rule(rule, &Env::read());
-            let items: Vec<Item> = fresh
-                .into_iter()
-                .filter(|item| item.busy.is_none() && ids.contains(&item.id))
-                .collect();
-            let stayed = ids.len() - items.len();
-            let before = fsutil::disk().free;
-            let outcome = nuke::nuke(&items);
-            let rescanned = scan_rule(rule, &Env::read());
-            let after = fsutil::disk().free;
-            let left: u64 = rescanned.iter().map(|item| item.bytes).sum();
-            let mut message = format!(
-                "Deleted {} of {} in {}. The disk shows {} more free space.",
-                outcome.deleted,
-                ids.len(),
-                rule.title,
-                fsutil::bytes(after.saturating_sub(before)),
+        let items: Vec<Item> = fresh
+            .into_iter()
+            .filter(|item| item.busy.is_none() && ids.contains(&item.id))
+            .collect();
+        progress.items = items.len();
+        progress.total = items.iter().map(|item| item.bytes).sum();
+        self.set_running(rule.id, Step::Deleting, &progress);
+        let before = fsutil::disk().free;
+        let mut posted = Instant::now();
+        let outcome = nuke::nuke(&items, &mut |now| {
+            if posted.elapsed() >= PROGRESS_EVERY {
+                posted = Instant::now();
+                self.set_running(rule.id, Step::Deleting, now);
+            }
+        });
+        progress.item = items.len();
+        progress.freed = outcome.freed;
+        self.set_running(rule.id, Step::Measuring, &progress);
+        let rescanned = scan_rule(rule, &Env::read());
+        let after = fsutil::disk().free;
+        let left: u64 = rescanned.iter().map(|item| item.bytes).sum();
+        let done = Done {
+            asked: ids.len(),
+            deleted: outcome.deleted,
+            freed: outcome.freed,
+            stayed,
+            errors: outcome.errors,
+        };
+        log::info!(
+            "cransweep: {} The disk shows {} more free space. Stayed: {:?}. Failed: {:?}",
+            done.summary(rule.title),
+            fsutil::bytes(after.saturating_sub(before)),
+            done.stayed,
+            done.errors
+        );
+        self.state.update(|state| {
+            let mut next = state.clone();
+            next.history.record_nuke(
+                rule.id,
+                outcome.freed,
+                left,
+                fsutil::unix(SystemTime::now()),
             );
-            if stayed > 0 {
-                message.push_str(&format!(" {stayed} came into use or went away and stayed."));
-            }
-            if !outcome.errors.is_empty() {
-                message.push_str(&format!(
-                    " {} failed: {}",
-                    outcome.errors.len(),
-                    outcome.errors.join("; ")
-                ));
-            }
-            log::info!("cransweep: {message}");
-            store.state.update(|state| {
-                let mut next = state.clone();
-                next.history.record_nuke(
-                    rule.id,
-                    outcome.freed,
-                    left,
-                    fsutil::unix(SystemTime::now()),
-                );
-                next.found.insert(
-                    rule.id,
-                    Found {
-                        items: rescanned.clone(),
-                        done: true,
-                    },
-                );
-                next.nuking = None;
-                next.disk = fsutil::disk();
-                next.message = Some(message.clone());
-                next.history.save();
-                next
+            next.found.insert(
+                rule.id,
+                Found {
+                    items: rescanned.clone(),
+                    done: true,
+                },
+            );
+            next.running = None;
+            next.disk = fsutil::disk();
+            next.message = Some(Message {
+                text: done.summary(rule.title),
+                ok: done.ok(),
             });
+            next.done.insert(rule.id, done.clone());
+            next.history.save();
+            next
         });
     }
 }

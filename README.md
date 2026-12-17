@@ -7,7 +7,7 @@ Each kind of trash has a rule in `src/rules.rs`:
 
 | Rule | What it finds | In use when |
 | --- | --- | --- |
-| Build folders | `target`, `build` and `.build` folders of Cargo, Gradle, CMake and SwiftPM projects under the home folder, outside Desktop, Documents, Downloads and Library. A folder that git tracks is source and stays. | it changed in the last 20 minutes |
+| Build folders | `target`, `build` and `.build` folders of Cargo, Gradle, CMake and SwiftPM projects under the home folder, outside Desktop, Documents, Downloads and Library. A folder that git tracks is source and stays. | it changed in the last 20 minutes. Cargo rewrites `.rustc_info.json` at each run, so that file does not count. |
 | Codex worktrees | `~/.codex/worktrees/*`. A delete also runs `git worktree prune` in the repository. | it changed in the last 8 hours |
 | CI caches | `~/ci-cache/*/*` and `~/actions-runner/*/_work` | a `Runner.Worker` process runs |
 | Browser code-sign copies | the copies of Chrome, Brave, Teams and Edge that macOS makes under `/var/folders/.../X` | the copy is newer than the running app |
@@ -21,6 +21,8 @@ Each kind of trash has a rule in `src/rules.rs`:
 | Android SDK extras | NDKs older than the two newest, system images that no emulator uses | an emulator runs |
 
 Items in use show a warning and are never deleted. A delete asks first and does not use the Trash. Deletes only reach paths at least two levels below the home folder or four levels below `/private/var/folders`.
+
+Scans and deletes wait in one queue and run one after another. A card whose delete waits says so. A bar at the top of the window shows the step that runs: the check that the items are still free, the delete with the item, the bytes freed and the files removed, then the scan of what is left. A delete goes on past an entry that it can't remove. It gives a folder of the item write permission and unlocks a locked file when the system refuses the first try. After the delete, the card lists the items that stayed in use and the entries that failed.
 
 Cransweep keeps the size of each rule at each scan in `~/Library/Application Support/Cransweep/history.json`. A card shows those sizes as bars and, after a delete, how much came back since then.
 
@@ -47,10 +49,11 @@ cargo run --release
 ```sh
 cargo test
 cargo test --test window_robot --features robot
+cargo test --test delete_robot --features robot
 cargo test --test icon_robot --features robot
 ```
 
-The window robot opens a hidden window, waits for the scan, opens a card and saves pictures to `target/captures`. It never presses a delete button. The icon robot draws `assets/icon.png` with Cranpose.
+The window robot opens a hidden window, waits for the scan, opens a card and saves pictures to `target/captures`. It never presses a delete button. The delete robot makes a scratch home folder with build folders and a Codex worktree, with a read-only folder and a locked file among them. It runs the window there with only the rules that look in the home folder (`CRANSWEEP_RULES=builds,codex-worktrees`), presses Delete on two cards in a row and checks that both deletes run to the end. The icon robot draws `assets/icon.png` with Cranpose.
 
 CI runs the format check, Clippy and the unit tests on each push and pull request. The robots need a GPU and run only on a developer's Mac.
 

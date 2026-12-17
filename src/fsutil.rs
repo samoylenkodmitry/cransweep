@@ -23,6 +23,11 @@ pub fn tilde(path: &Path) -> String {
     }
 }
 
+// Files that a tool rewrites without a build: Cargo rewrites
+// `target/.rustc_info.json` each time it runs in the project, even for
+// `cargo metadata`. A change of them does not put a folder in use.
+const NOT_A_CHANGE: [&str; 1] = [".rustc_info.json"];
+
 /// The bytes the files under `path` take on disk and the newest change
 /// among them. Hard links count once. The walk stays on the volume of
 /// `path` and does not follow symbolic links. APFS clones count in full,
@@ -56,6 +61,7 @@ pub fn measure(path: &Path) -> (u64, Option<SystemTime>) {
             total += meta.blocks() * 512;
             if let Ok(modified) = meta.modified()
                 && newest.is_none_or(|known| modified > known)
+                && !NOT_A_CHANGE.iter().any(|name| entry.file_name() == *name)
             {
                 newest = Some(modified);
             }
@@ -196,5 +202,26 @@ pub fn ago(now: SystemTime, time: SystemTime) -> String {
         60..3_600 => format!("{} min ago", seconds / 60),
         3_600..86_400 => format!("{} h ago", seconds / 3_600),
         _ => format!("{} d ago", seconds / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cargo_info_file_is_not_a_change() {
+        let dir = std::env::temp_dir().join(format!("cransweep-measure-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("debug")).unwrap();
+        fs::write(dir.join("debug/app"), b"binary").unwrap();
+        fs::write(dir.join(".rustc_info.json"), b"{}").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3_600);
+        for path in [dir.join("debug/app"), dir.join("debug"), dir.clone()] {
+            fs::File::open(&path).unwrap().set_modified(old).unwrap();
+        }
+        let (_, newest) = measure(&dir);
+        assert_eq!(newest, Some(old));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
