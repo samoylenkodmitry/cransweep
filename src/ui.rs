@@ -17,8 +17,8 @@ use crate::fsutil::{ago, bytes};
 use crate::history::Sample;
 use crate::icons;
 use crate::model::{Category, Item};
-use crate::rules::{RULES, Rule};
-use crate::store::{AppState, Store};
+use crate::rules::{self, Rule};
+use crate::store::{AppState, Done, Running, Step, Store};
 
 const ACCENT: Color = Color::from_rgb_u8(255, 107, 53);
 
@@ -78,37 +78,63 @@ fn Screen() {
         move || {
             let state = Rc::clone(&state);
             Column(
-                Modifier::empty()
-                    .fill_max_size()
-                    .vertical_scroll(scroll, false)
-                    .padding_symmetric(28.0, 24.0),
-                ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(18.0)),
+                Modifier::empty().fill_max_size(),
+                ColumnSpec::default(),
                 move || {
-                    Header(store, Rc::clone(&state));
-                    if let Some(message) = state.message.clone() {
-                        Banner(store, message);
+                    // The status stays at the top while the cards scroll.
+                    let busy = state.running.is_some()
+                        || !state.waiting.is_empty()
+                        || state.scan_waits
+                        || state.message.is_some();
+                    if busy {
+                        Box(
+                            Modifier::empty()
+                                .fill_max_width()
+                                .padding_each(28.0, 16.0, 28.0, 0.0),
+                            BoxSpec::default(),
+                            {
+                                let state = Rc::clone(&state);
+                                move || StatusBar(store, Rc::clone(&state))
+                            },
+                        );
                     }
-                    Stats(Rc::clone(&state));
-                    Filters(filter, Rc::clone(&state));
-                    for rule in RULES {
-                        if filter.get().is_some_and(|only| only != rule.category) {
-                            continue;
-                        }
-                        let found = state.found.get(rule.id);
-                        let empty = found.is_some_and(|found| found.done && found.items.is_empty());
-                        if empty && filter.get().is_none() {
-                            continue;
-                        }
-                        RuleCard(store, rule, Rc::clone(&state), open, confirm);
-                    }
-                    Text(
-                        "Cransweep deletes only what a card lists and only after you confirm. \
-                         Items in use wait for the next scan.",
-                        Modifier::empty().padding_symmetric(4.0, 8.0),
-                        colored(
-                            &liquid_typography().caption1,
-                            liquid_colors().tertiary_label,
-                        ),
+                    let state = Rc::clone(&state);
+                    Column(
+                        Modifier::empty()
+                            .fill_max_width()
+                            .weight(1.0)
+                            .vertical_scroll(scroll, false)
+                            .padding_symmetric(28.0, 24.0),
+                        ColumnSpec::default()
+                            .vertical_arrangement(LinearArrangement::SpacedBy(18.0)),
+                        move || {
+                            Header(store, Rc::clone(&state));
+                            Stats(Rc::clone(&state));
+                            Filters(filter, Rc::clone(&state));
+                            for rule in rules::active() {
+                                if filter.get().is_some_and(|only| only != rule.category) {
+                                    continue;
+                                }
+                                let found = state.found.get(rule.id);
+                                let empty =
+                                    found.is_some_and(|found| found.done && found.items.is_empty());
+                                let shown = state.done.contains_key(rule.id)
+                                    || state.nuking() == Some(rule.id);
+                                if empty && !shown && filter.get().is_none() {
+                                    continue;
+                                }
+                                RuleCard(store, rule, Rc::clone(&state), open, confirm);
+                            }
+                            Text(
+                                "Cransweep deletes only what a card lists and only after you confirm. \
+                             Items in use wait for the next scan.",
+                                Modifier::empty().padding_symmetric(4.0, 8.0),
+                                colored(
+                                    &liquid_typography().caption1,
+                                    liquid_colors().tertiary_label,
+                                ),
+                            );
+                        },
                     );
                 },
             );
@@ -117,6 +143,153 @@ fn Screen() {
             }
         },
     );
+}
+
+fn title_of(rule_id: &str) -> &'static str {
+    rules::rule(rule_id).map_or("a rule", |rule| rule.title)
+}
+
+// The line that says what a running delete does now, and the share of its
+// bytes that is gone.
+fn running_text(running: &Running) -> (String, String, f32) {
+    let title = title_of(running.rule);
+    let progress = &running.progress;
+    let share = if progress.total > 0 {
+        progress.freed as f32 / progress.total as f32
+    } else {
+        0.0
+    };
+    match running.step {
+        Step::Checking => (
+            format!("Checking {title}"),
+            format!(
+                "The rule scans again, so that {} in use now stay.",
+                if progress.items == 1 {
+                    "an item"
+                } else {
+                    "items"
+                }
+            ),
+            0.0,
+        ),
+        Step::Deleting => (
+            format!(
+                "Deleting {title}: item {} of {}",
+                progress.item.max(1),
+                progress.items
+            ),
+            format!(
+                "{}. {} of {} freed, {} files and folders removed.",
+                progress.label,
+                bytes(progress.freed),
+                bytes(progress.total),
+                progress.entries
+            ),
+            share,
+        ),
+        Step::Measuring => (
+            format!("Measuring what is left in {title}"),
+            format!("{} freed.", bytes(progress.freed)),
+            1.0,
+        ),
+    }
+}
+
+#[composable]
+fn StatusBar(store: Handle<Arc<Store>>, state: Rc<AppState>) {
+    let colors = liquid_colors();
+    Card(Modifier::empty().fill_max_width(), move || {
+        let state = Rc::clone(&state);
+        Column(
+            Modifier::empty().fill_max_width().padding(14.0),
+            ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(10.0)),
+            move || {
+                if let Some(running) = state.running.clone() {
+                    let (title, detail, share) = running_text(&running);
+                    Row(
+                        Modifier::empty().fill_max_width(),
+                        RowSpec::default()
+                            .vertical_alignment(VerticalAlignment::CenterVertically)
+                            .horizontal_arrangement(LinearArrangement::SpacedBy(12.0)),
+                        move || {
+                            LiquidActivityIndicator(
+                                Modifier::empty(),
+                                LiquidActivityIndicatorSize::Medium,
+                                None,
+                            );
+                            let (title, detail) = (title.clone(), detail.clone());
+                            Column(
+                                Modifier::empty().weight(1.0),
+                                ColumnSpec::default()
+                                    .vertical_arrangement(LinearArrangement::SpacedBy(4.0)),
+                                move || {
+                                    Text(
+                                        title.clone(),
+                                        Modifier::empty(),
+                                        colored(&liquid_typography().headline, colors.label),
+                                    );
+                                    Text(
+                                        detail.clone(),
+                                        Modifier::empty(),
+                                        colored(
+                                            &liquid_typography().footnote,
+                                            colors.secondary_label,
+                                        ),
+                                    );
+                                    LiquidLinearProgressIndicator(
+                                        Modifier::empty().fill_max_width(),
+                                        share,
+                                    );
+                                },
+                            );
+                        },
+                    );
+                }
+                let mut next: Vec<String> = state
+                    .waiting
+                    .iter()
+                    .map(|rule| title_of(rule).to_owned())
+                    .collect();
+                if state.scan_waits {
+                    next.push("a scan".to_owned());
+                }
+                if !next.is_empty() {
+                    Text(
+                        format!("Waiting: {}.", next.join(", ")),
+                        Modifier::empty(),
+                        colored(&liquid_typography().subheadline, colors.secondary_label),
+                    );
+                }
+                if let Some(message) = state.message.clone() {
+                    Row(
+                        Modifier::empty().fill_max_width(),
+                        RowSpec::default()
+                            .vertical_alignment(VerticalAlignment::CenterVertically)
+                            .horizontal_arrangement(LinearArrangement::SpacedBy(12.0)),
+                        move || {
+                            if message.ok {
+                                Icon(icons::CHECK_CIRCLE, None, 22.0, colors.success);
+                            } else {
+                                Icon(icons::WARNING, None, 22.0, colors.warning);
+                            }
+                            Text(
+                                message.text.clone(),
+                                Modifier::empty().weight(1.0),
+                                colored(&liquid_typography().callout, colors.label),
+                            );
+                            GlassIconButton(
+                                Modifier::empty(),
+                                GlassButtonSpec::plain(),
+                                32.0,
+                                move || store.get().dismiss_message(),
+                                icons_close(),
+                            );
+                        },
+                    );
+                }
+            },
+        );
+    });
 }
 
 #[composable]
@@ -189,35 +362,6 @@ fn Header(store: Handle<Arc<Store>>, state: Rc<AppState>) {
             );
         },
     );
-}
-
-#[composable]
-fn Banner(store: Handle<Arc<Store>>, message: String) {
-    let colors = liquid_colors();
-    Card(Modifier::empty().fill_max_width(), move || {
-        let message = message.clone();
-        Row(
-            Modifier::empty().fill_max_width().padding(14.0),
-            RowSpec::default()
-                .vertical_alignment(VerticalAlignment::CenterVertically)
-                .horizontal_arrangement(LinearArrangement::SpacedBy(12.0)),
-            move || {
-                Icon(icons::CHECK_CIRCLE, None, 22.0, colors.success);
-                Text(
-                    message.clone(),
-                    Modifier::empty().weight(1.0),
-                    colored(&liquid_typography().callout, colors.label),
-                );
-                GlassIconButton(
-                    Modifier::empty(),
-                    GlassButtonSpec::plain(),
-                    32.0,
-                    move || store.get().dismiss_message(),
-                    icons_close(),
-                );
-            },
-        );
-    });
 }
 
 fn icons_close() -> &'static str {
@@ -331,7 +475,7 @@ fn Filters(filter: MutableState<Option<Category>>, state: Rc<AppState>) {
                 "All".into(),
             );
             for category in Category::ALL {
-                let size: u64 = RULES
+                let size: u64 = rules::active()
                     .iter()
                     .filter(|rule| rule.category == category)
                     .map(|rule| state.rule_bytes(rule.id))
@@ -372,7 +516,8 @@ fn RuleCard(
             .filter(|item| item.busy.is_some())
             .count(),
         done: found.done,
-        nuking: state.nuking == Some(rule.id),
+        nuking: state.nuking() == Some(rule.id),
+        waiting: state.waits(rule.id),
         chosen: state.chosen(rule.id).len(),
         chosen_bytes: state.chosen_bytes(rule.id),
     };
@@ -386,15 +531,37 @@ fn RuleCard(
         .zip(history.left.last().copied());
     let items = Rc::new(found.items);
     let unticked = Rc::new(state.unticked.clone());
+    let running = state
+        .running
+        .clone()
+        .filter(|running| running.rule == rule.id);
+    let done = state.done.get(rule.id).cloned();
     Card(Modifier::empty().fill_max_width(), move || {
         let items = Rc::clone(&items);
         let unticked = Rc::clone(&unticked);
         let scans = scans.clone();
+        let running = running.clone();
+        let done = done.clone();
         Column(
             Modifier::empty().fill_max_width().padding(18.0),
             ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(12.0)),
             move || {
                 RuleHeader(rule, color, scans.clone(), summary, confirm);
+                if let Some(running) = running.clone() {
+                    CardProgress(running);
+                } else if summary.waiting {
+                    Text(
+                        "This delete waits for the scan or delete that runs now.",
+                        Modifier::empty(),
+                        colored(
+                            &liquid_typography().footnote,
+                            liquid_colors().secondary_label,
+                        ),
+                    );
+                }
+                if let Some(done) = done.clone() {
+                    DoneLines(done);
+                }
                 if let Some((last, left)) = last_nuke {
                     CameBack(last, left, summary.total);
                 }
@@ -417,6 +584,7 @@ struct Summary {
     busy: usize,
     done: bool,
     nuking: bool,
+    waiting: bool,
     chosen: usize,
     chosen_bytes: u64,
 }
@@ -445,11 +613,99 @@ fn RuleHeader(
                     LiquidActivityIndicatorSize::Medium,
                     Some(color),
                 );
+            } else if summary.waiting {
+                GlassButton(
+                    Modifier::empty(),
+                    GlassButtonSpec::plain(),
+                    || {},
+                    || GlassButtonLabel("Waiting".into(), GlassButtonSpec::plain()),
+                );
             } else {
                 let all_busy = summary.count > 0 && summary.busy == summary.count;
                 NukeButton(summary.chosen, summary.chosen_bytes, all_busy, move || {
                     confirm.set(Some(rule.id))
                 });
+            }
+        },
+    );
+}
+
+// The step of the delete of this card and its bar.
+#[composable]
+fn CardProgress(running: Running) {
+    let (title, detail, share) = running_text(&running);
+    Column(
+        Modifier::empty().fill_max_width(),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(4.0)),
+        move || {
+            let colors = liquid_colors();
+            Text(
+                format!("{title}. {detail}"),
+                Modifier::empty(),
+                colored(&liquid_typography().footnote, colors.secondary_label),
+            );
+            LiquidLinearProgressIndicator(Modifier::empty().fill_max_width(), share);
+        },
+    );
+}
+
+// The most lines of one kind that a card shows for the last delete.
+const SHOWN_LINES: usize = 3;
+
+// What the last delete of this card did: the counts, then what stayed and
+// what failed.
+#[composable]
+fn DoneLines(done: Done) {
+    Column(
+        Modifier::empty().fill_max_width(),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(4.0)),
+        move || {
+            let colors = liquid_colors();
+            let ok = done.ok();
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default()
+                    .vertical_alignment(VerticalAlignment::CenterVertically)
+                    .horizontal_arrangement(LinearArrangement::SpacedBy(8.0)),
+                {
+                    let done = done.clone();
+                    move || {
+                        if ok {
+                            Icon(icons::CHECK_CIRCLE, None, 16.0, colors.success);
+                        } else {
+                            Icon(icons::WARNING, None, 16.0, colors.warning);
+                        }
+                        Text(
+                            format!(
+                                "The last delete removed {} of {} items and freed {}.",
+                                done.deleted,
+                                done.asked,
+                                bytes(done.freed)
+                            ),
+                            Modifier::empty().weight(1.0),
+                            colored(&liquid_typography().footnote, colors.label),
+                        );
+                    }
+                },
+            );
+            for (heading, lines) in [("Stayed", &done.stayed), ("Failed", &done.errors)] {
+                for line in lines.iter().take(SHOWN_LINES) {
+                    Text(
+                        format!("{heading}: {line}"),
+                        Modifier::empty().padding_each(24.0, 0.0, 0.0, 0.0),
+                        colored(&liquid_typography().caption1, colors.secondary_label),
+                    );
+                }
+                if lines.len() > SHOWN_LINES {
+                    Text(
+                        format!(
+                            "{heading}: {} more, listed in the log.",
+                            lines.len() - SHOWN_LINES
+                        ),
+                        Modifier::empty().padding_each(24.0, 0.0, 0.0, 0.0),
+                        colored(&liquid_typography().caption1, colors.tertiary_label),
+                    );
+                }
             }
         },
     );
@@ -833,7 +1089,7 @@ fn ConfirmNuke(
     state: Rc<AppState>,
     confirm: MutableState<Option<&'static str>>,
 ) {
-    let Some(rule) = RULES.iter().find(|rule| rule.id == rule_id) else {
+    let Some(rule) = rules::rule(rule_id) else {
         return;
     };
     let count = state.chosen(rule_id).len();

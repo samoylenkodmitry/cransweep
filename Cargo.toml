@@ -1,6 +1,6 @@
 [package]
 name = "cransweep"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0 OR MIT"
@@ -33,6 +33,12 @@ robot = ["cranpose/robot"]
 [[test]]
 name = "window_robot"
 path = "tests/robots/window.rs"
+harness = false
+required-features = ["desktop", "renderer-wgpu", "robot"]
+
+[[test]]
+name = "delete_robot"
+path = "tests/robots/delete.rs"
 harness = false
 required-features = ["desktop", "renderer-wgpu", "robot"]
 

@@ -2,12 +2,12 @@
 //! nothing.
 
 use crate::fsutil::{ago, bytes};
-use crate::rules::{Env, RULES};
+use crate::rules::{self, Env};
 use crate::store::scan_rule;
 
 pub fn print() {
     let env = Env::read();
-    for rule in RULES {
+    for rule in rules::active() {
         let items = scan_rule(rule, &env);
         let total: u64 = items.iter().map(|item| item.bytes).sum();
         println!("\n{}  {}", rule.title, bytes(total));
