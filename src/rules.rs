@@ -446,7 +446,9 @@ impl Tree {
             }
             for child in subdirs(&dir) {
                 let child_name = name(&child);
-                if let Some(kind) = build_kind(&dir, &child_name) {
+                let kind = build_kind(&dir, &child_name)
+                    .or_else(|| is_cargo_output(&child).then_some(CARGO_OUTPUT));
+                if let Some(kind) = kind {
                     builds.push(Build {
                         folder: child,
                         project: dir.clone(),
@@ -489,6 +491,8 @@ impl Tree {
 
 const NPM_PACKAGES: &str = "npm packages";
 const GODOT_IMPORTS: &str = "Godot import cache";
+/// A Cargo target folder with a name or a place of its own.
+const CARGO_OUTPUT: &str = "Cargo output";
 
 fn builds(env: &Env) -> Vec<Item> {
     fsutil::parallel(&env.tree().builds, |build| {
@@ -498,6 +502,9 @@ fn builds(env: &Env) -> Vec<Item> {
             kind,
             in_git,
         } = build;
+        if nuke::guard(folder).is_err() {
+            return None;
+        }
         let state = git_state(project, &name(folder));
         if state == GitState::Tracked {
             return None;
@@ -507,7 +514,12 @@ fn builds(env: &Env) -> Vec<Item> {
         let item = Item::new(
             "builds",
             &folder.to_string_lossy(),
-            format!("{}  {kind}", name(project)),
+            // The folder above such output is often no project.
+            if *kind == CARGO_OUTPUT {
+                format!("{}  {kind}", name(folder))
+            } else {
+                format!("{}  {kind}", name(project))
+            },
             Action::Remove(vec![folder.clone()]),
         )
         .with_detail(tilde(folder))
@@ -516,6 +528,16 @@ fn builds(env: &Env) -> Vec<Item> {
         Some(if *kind == NPM_PACKAGES {
             item.optional(true)
                 .with_note("The project needs an install by its package manager afterwards.")
+        } else if let Some(other) = (*kind == CARGO_OUTPUT)
+            .then(|| not_from_cargo(folder))
+            .flatten()
+        {
+            item.optional(true)
+                .with_note(format!("It also holds {other}, which Cargo does not make."))
+        } else if *kind == CARGO_OUTPUT && !project.join("Cargo.toml").is_file() {
+            // Such as the build of a test run in a folder with its results.
+            item.optional(true)
+                .with_note("It is outside its project. A new build can differ from this one.")
         } else if *in_git && state != GitState::Ignored {
             item.optional(true)
                 .with_note("Git does not ignore this folder, so it can hold source files.")
@@ -568,6 +590,44 @@ pub fn build_kind(parent: &Path, child: &str) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// Whether Cargo writes its output to `folder`, whatever its name is, such as
+/// the folder in `CARGO_TARGET_DIR`. Cargo puts both files in a target folder
+/// that it makes. It makes no tag in a folder that was there before.
+fn is_cargo_output(folder: &Path) -> bool {
+    folder.join(".rustc_info.json").is_file()
+        && fs::read_to_string(folder.join("CACHEDIR.TAG")).is_ok_and(|tag| {
+            tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55")
+                && tag.contains("created by cargo")
+        })
+}
+
+// The first entry of a Cargo target folder that Cargo does not make.
+fn not_from_cargo(folder: &Path) -> Option<String> {
+    let mut entries: Vec<_> = match fs::read_dir(folder) {
+        Ok(entries) => entries.flatten().collect(),
+        Err(_) => return Some("files that Cransweep can't read".to_owned()),
+    };
+    entries.sort_by_key(|entry| entry.file_name());
+    entries.into_iter().find_map(|entry| {
+        let path = entry.path();
+        let entry_name = name(&path);
+        let from_cargo = match entry_name.as_str() {
+            "CACHEDIR.TAG"
+            | ".rustc_info.json"
+            | ".rustdoc_fingerprint.json"
+            | ".future-incompat-report.json"
+            | ".DS_Store" => true,
+            "doc" | "package" | "tmp" | "cargo-timings" => path.is_dir(),
+            // The folder of a profile, such as `debug`.
+            _ if path.join(".cargo-lock").is_file() => true,
+            // The folder of a target platform holds profiles.
+            _ if path.join("CACHEDIR.TAG").is_file() => return not_from_cargo(&path),
+            _ => false,
+        };
+        (!from_cargo).then_some(entry_name)
+    })
 }
 
 // What git says about a folder with the name of build output.
@@ -1841,6 +1901,75 @@ mod tests {
         fs::remove_file(fixture.repo.join(".git/HEAD")).unwrap();
         let items = builds(&env(&fixture.root, processes));
         assert!(by_label(&items, "app  Cargo target").optional);
+    }
+
+    // A target folder as Cargo leaves it.
+    fn cargo_output(folder: &Path) {
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n\
+                   # This file is a cache directory tag created by cargo.\n";
+        for profile in ["debug", "aarch64-linux-android/release"] {
+            fs::create_dir_all(folder.join(profile)).unwrap();
+            fs::write(folder.join(profile).join(".cargo-lock"), b"").unwrap();
+        }
+        fs::create_dir_all(folder.join("tmp")).unwrap();
+        fs::write(folder.join(".rustc_info.json"), b"{}").unwrap();
+        fs::write(folder.join("CACHEDIR.TAG"), tag).unwrap();
+        fs::write(folder.join("aarch64-linux-android/CACHEDIR.TAG"), tag).unwrap();
+    }
+
+    #[test]
+    fn cargo_output_is_found_under_any_name() {
+        let fixture = Fixture::new("cargo-output");
+        let code = fixture.root.join("code");
+        let beside = fixture.repo.join("target-linux");
+        let results = fixture.repo.join("evidence/host");
+        for folder in [
+            &beside,
+            &results,
+            &code.join("ui-target"),
+            &code.join("mixed"),
+        ] {
+            cargo_output(folder);
+        }
+        fs::write(fixture.repo.join("Cargo.toml"), b"[package]\n").unwrap();
+        fs::write(
+            fixture.repo.join(".gitignore"),
+            b"/target-linux\n/evidence\n",
+        )
+        .unwrap();
+        fs::write(code.join("mixed/aarch64-linux-android/notes.md"), b"mine").unwrap();
+        // The tag of another tool, and Cargo's file without a tag.
+        cargo_output(&code.join("cache"));
+        fs::write(
+            code.join("cache/CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        cargo_output(&code.join("untagged"));
+        fs::remove_file(code.join("untagged/CACHEDIR.TAG")).unwrap();
+
+        let items = builds(&env(&fixture.root, vec![process("zsh", None)]));
+        assert_eq!(items.len(), 4, "{items:#?}");
+        let of = |label: &str| {
+            let item = by_label(&items, label);
+            assert_eq!(item.busy, None);
+            (item.optional, item.note.clone().unwrap_or_default())
+        };
+        assert_eq!(of("target-linux  Cargo output"), (false, String::new()));
+        for label in ["host  Cargo output", "ui-target  Cargo output"] {
+            let (optional, note) = of(label);
+            assert!(optional && note.starts_with("It is outside its project"));
+        }
+        let (optional, note) = of("mixed  Cargo output");
+        assert!(optional && note.contains("notes.md"), "{note}");
+        // Another process that writes there holds it.
+        let command = format!("rustc --out-dir {}/debug/deps", beside.display());
+        let items = builds(&env(&fixture.root, vec![process(&command, None)]));
+        assert!(
+            by_label(&items, "target-linux  Cargo output")
+                .busy
+                .is_some()
+        );
     }
 
     #[test]
