@@ -187,6 +187,12 @@ pub fn review_clone(dir: &Path, kept: Option<&Path>) -> Review {
         return Review::blocked(reason);
     }
     if git(dir, &["rev-parse", "--verify", "-q", "HEAD^{commit}"]).is_none() {
+        // A `git init` without a commit is a plain folder: git keeps
+        // nothing of it.
+        let empty = git(dir, &["for-each-ref", "--count=1"]).is_some_and(|refs| refs.is_empty());
+        if empty && kept.is_none() {
+            return Review::default();
+        }
         return Review::blocked("git can't read its commit");
     }
     match git(dir, &["stash", "list"]) {
@@ -658,6 +664,21 @@ pub mod tests {
         assert_eq!(
             review_folder(&task).blocker.as_deref(),
             Some("app: 1 file is not committed")
+        );
+    }
+
+    #[test]
+    fn a_repository_without_commits_does_not_hold_a_task_folder() {
+        let fixture = Fixture::new("empty-repo");
+        let task = fixture.root.join("code/task");
+        let empty = task.join("repo");
+        fs::create_dir_all(&empty).unwrap();
+        run(&empty, &["init", "-q", "-b", "main"]);
+        assert_eq!(review_folder(&task), Review::default());
+        commit(&empty, "first");
+        assert_eq!(
+            review_folder(&task).blocker.as_deref(),
+            Some("repo: main has commits that are not pushed")
         );
     }
 

@@ -682,14 +682,16 @@ fn object_lenders(clones: &[&Path]) -> Vec<PathBuf> {
 fn codex_worktrees(env: &Env) -> Vec<Item> {
     fsutil::parallel(&subdirs(&env.path(CODEX_WORKTREES)), |task| {
         let review = checkout::review_folder(task);
-        let label = name(task);
+        let repos = worktree_repos(task);
+        let key = name(task);
+        let projects: Vec<String> = repos.iter().map(|repo| name(repo)).collect();
         let item = Item::new(
             "codex-worktrees",
-            &label,
-            label.clone(),
+            &key,
+            format!("{key}  {}", projects.join(", ")).trim_end(),
             Action::RemoveWorktree {
                 path: task.clone(),
-                repos: worktree_repos(task),
+                repos,
             },
         )
         .optional(!review.only_here.is_empty())

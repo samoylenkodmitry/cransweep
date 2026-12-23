@@ -7,20 +7,36 @@ Each kind of trash has a rule in `src/rules.rs`:
 
 | Rule | What it finds | In use when |
 | --- | --- | --- |
-| Build folders | `target`, `build` and `.build` folders of Cargo, Gradle, CMake and SwiftPM projects under the home folder, outside Desktop, Documents, Downloads and Library. A folder that git tracks is source and stays. | it changed in the last 20 minutes. Cargo rewrites `.rustc_info.json` at each run, so that file does not count. |
-| Codex worktrees | `~/.codex/worktrees/*`. A delete also runs `git worktree prune` in the repository. | it changed in the last 8 hours |
+| Build folders | the build output of Cargo, Gradle, CMake, SwiftPM and Flutter projects, `.cxx`, `.dart_tool`, `.godot` and `node_modules` under the home folder, outside Desktop, Documents, Downloads and Library. A folder that git tracks is source and stays. `node_modules` needs a lock file beside it and has no tick. | it changed in the last 20 minutes, or a process uses it. Cargo rewrites `.rustc_info.json` at each run, so that file does not count. |
+| Codex worktrees | `~/.codex/worktrees/*`. A delete also runs `git worktree prune` in the repository. | it changed in the last 8 hours, a process uses it or git has no copy of its work |
+| Old git worktrees | the other folders that `git worktree add` made. A worktree has a tick when the main branch has its commits or the server deleted its branch after a push. | it changed in the last 8 hours, a process uses it or git has no copy of its work |
+| Duplicate clones | clones of a repository that has another clone. The clone with the most worktrees stays, then the one that was used last. The others have no tick. | it changed in the last day, a process or another clone uses it or git has no copy of its work |
+| Agent scratch folders | the session folders of Claude Code in `/private/tmp/claude-<user id>` | it changed in the last day, a process uses it or a checkout in it has work without a copy |
 | CI caches | `~/ci-cache/*/*` and `~/actions-runner/*/_work` | a `Runner.Worker` process runs |
 | Browser code-sign copies | the copies of Chrome, Brave, Teams and Edge that macOS makes under `/var/folders/.../X` | the copy is newer than the running app |
 | App caches | the folders of `~/Library/Caches`, larger than 100 MB, without `com.apple.*` | its app runs, or it changed in the last 10 minutes |
 | Metal archive folders | the `gpuarchiver-*` folders that macOS makes under `/var/folders/.../C/com.apple.gpuarchiver`, one for each Metal binary archive of a process | it changed in the last day |
-| Package manager caches | the caches of uv, npm, bun and Homebrew | the tool runs |
+| Package manager caches | the caches of uv, npm, bun, Homebrew, the GitHub CLI and the Dart analyzer | the tool runs |
 | Cargo downloads | `~/.cargo/git/checkouts`, `~/.cargo/registry/src` and `cache` | Cargo or rustc runs |
-| Old Gradle versions | Gradle caches and distributions other than the two newest versions | a daemon of the version runs |
+| Gradle caches | Gradle versions other than the two newest, the build cache, daemon logs and temporary files. The downloaded dependencies have no tick. | Gradle runs |
 | Old Rust toolchains | toolchains that no `rust-toolchain` file in the projects pins | a process of the toolchain runs |
-| Xcode leftovers | DerivedData, simulator runtimes without a simulator, data of deleted simulators, old device support | Xcode runs |
-| Android SDK extras | NDKs older than the two newest, system images that no emulator uses | an emulator runs |
+| Old IDE versions | settings, plugins and logs of Android Studio and JetBrains versions that have a newer version and no installed app. They have no tick. | it changed in the last 7 days |
+| Xcode leftovers | DerivedData, compiled Clang modules, simulator runtimes without a simulator, data of deleted simulators, old device support | Xcode runs |
+| Android SDK extras | NDKs and build tools older than the two newest, system images that no emulator uses | an emulator runs |
 
-Items in use show a warning and are never deleted. A delete asks first and does not use the Trash. Deletes only reach paths at least two levels below the home folder or four levels below `/private/var/folders`.
+Items in use show a warning with the reason and are never deleted. An item without a tick is free to go, but its delete costs more than a new build or download, so you pick it. A delete asks first and does not use the Trash. Deletes only reach paths at least two levels below the home folder, four levels below `/private/var/folders` or the session folders of Claude Code.
+
+A checkout stays when it has one of these:
+
+- files that are not committed
+- a commit on no branch, or in a clone a commit that is neither pushed nor in the clone that stays
+- a stash, in a clone
+- a rebase, merge or bisect that is not finished
+- submodules, a `git worktree lock` or another checkout inside it
+
+The branch of a deleted worktree stays in its repository. Git ignores some files that no build makes again, such as keys. A checkout with such files loses its tick and names them, unless the other checkout has the same file. Cransweep asks git again right before it deletes a checkout. It reads the last known state of the server and fetches nothing.
+
+Cransweep has no rule for data that can have no copy: chats and files of agents in `~/.claude/projects`, `~/.codex/sessions` and `~/.gemini`, and output folders that git ignores and no known build tool makes.
 
 Scans and deletes wait in one queue and run one after another. A card whose delete waits says so. A bar at the top of the window shows the step that runs: the check that the items are still free, the delete with the item, the bytes freed and the files removed, then the scan of what is left. A delete goes on past an entry that it can't remove. It gives a folder of the item write permission and unlocks a locked file when the system refuses the first try. After the delete, the card lists the items that stayed in use and the entries that failed.
 
@@ -53,7 +69,7 @@ cargo test --test delete_robot --features robot
 cargo test --test icon_robot --features robot
 ```
 
-The window robot opens a hidden window, waits for the scan, opens a card and saves pictures to `target/captures`. It never presses a delete button. The delete robot makes a scratch home folder with build folders and a Codex worktree, with a read-only folder and a locked file among them. It runs the window there with only the rules that look in the home folder (`CRANSWEEP_RULES=builds,codex-worktrees`), presses Delete on two cards in a row and checks that both deletes run to the end. The icon robot draws `assets/icon.png` with Cranpose.
+The window robot opens a hidden window, waits for the scan, opens a card and saves pictures to `target/captures`. It never presses a delete button. The delete robot makes a scratch home folder with build folders and a Codex worktree, with a read-only folder and a locked file among them. It runs the window there with only the rules that look in the home folder (`CRANSWEEP_RULES=builds,codex-worktrees,worktrees`), presses Delete on three cards in a row and checks that the deletes run to the end. A worktree with a file that is not committed and one that is not merged must still be there. The icon robot draws `assets/icon.png` with Cranpose.
 
 CI runs the format check, Clippy and the unit tests on each push and pull request. The robots need a GPU and run only on a developer's Mac.
 
