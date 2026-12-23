@@ -50,10 +50,10 @@ impl Category {
 pub enum Action {
     /// Deletes each path with everything under it.
     Remove(Vec<PathBuf>),
-    /// Deletes a worktree, or a folder with worktrees in it, then prunes
-    /// the worktree records of the repositories they belong to. The delete
-    /// asks git once more whether work would be lost.
-    RemoveWorktree { path: PathBuf, repos: Vec<PathBuf> },
+    /// Deletes a worktree, or a folder with worktrees in it, then the
+    /// records of these worktrees in their repositories. The delete asks git
+    /// once more whether work would be lost.
+    RemoveWorktree { path: PathBuf },
     /// Deletes a clone of a repository that has another clone, `kept`. The
     /// delete asks git once more whether work would be lost.
     RemoveClone { path: PathBuf, kept: PathBuf },
@@ -88,7 +88,7 @@ impl Item {
     pub fn new(rule: &str, key: &str, label: impl Into<String>, action: Action) -> Self {
         let paths = match &action {
             Action::Remove(paths) => paths.clone(),
-            Action::RemoveWorktree { path, .. } | Action::RemoveClone { path, .. } => {
+            Action::RemoveWorktree { path } | Action::RemoveClone { path, .. } => {
                 vec![path.clone()]
             }
             Action::Run(_) => Vec::new(),

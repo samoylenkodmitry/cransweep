@@ -102,31 +102,29 @@ pub fn kind(dir: &Path) -> Option<Kind> {
     Some(Kind::Worktree { gitdir, repo })
 }
 
-/// The checkouts in `folder`, the folder itself included, down to `depth`
-/// levels. The walk does not look inside a checkout it found.
-pub fn inside(folder: &Path, depth: usize) -> Vec<(PathBuf, Kind)> {
+/// Every checkout in `folder`, the folder itself included. A checkout can
+/// hold others. The walk skips build output.
+pub fn inside(folder: &Path) -> Vec<(PathBuf, Kind)> {
     let mut found = Vec::new();
-    let mut stack = vec![(folder.to_path_buf(), 0)];
-    while let Some((dir, level)) = stack.pop() {
+    let mut stack = vec![folder.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        stack.extend(subdirs(&dir).into_iter().filter(|child| {
+            let child = name(child);
+            child != ".git" && build_kind(&dir, &child).is_none()
+        }));
         if let Some(kind) = kind(&dir) {
             found.push((dir, kind));
-        } else if level < depth {
-            stack.extend(subdirs(&dir).into_iter().map(|child| (child, level + 1)));
         }
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
     found
 }
 
-/// How deep the folder of an agent task can hold its checkouts.
-pub const TASK_DEPTH: usize = 3;
-
 /// What a delete of a task folder with checkouts in it would lose. The
 /// folder can also be a worktree itself.
 pub fn review_folder(folder: &Path) -> Review {
     let mut review = Review::default();
-    let checkouts = inside(folder, TASK_DEPTH);
-    for (dir, kind) in &checkouts {
+    for (dir, kind) in &inside(folder) {
         let part = match kind {
             Kind::Worktree { gitdir, repo } => review_worktree(dir, gitdir, repo),
             Kind::Clone => review_clone(dir, None),
@@ -134,7 +132,8 @@ pub fn review_folder(folder: &Path) -> Review {
         let prefix = if dir == folder {
             String::new()
         } else {
-            format!("{}/", name(dir))
+            let path = dir.strip_prefix(folder).unwrap_or(dir);
+            format!("{}/", path.display())
         };
         if review.blocker.is_none() {
             review.blocker = part.blocker.map(|reason| match prefix.as_str() {
@@ -666,6 +665,32 @@ pub mod tests {
         assert_eq!(
             review_folder(&task).blocker.as_deref(),
             Some("app: 1 file is not committed")
+        );
+    }
+
+    #[test]
+    fn a_task_folder_finds_deep_and_nested_checkouts() {
+        let fixture = Fixture::new("deep");
+        let task = fixture.root.join("code/task");
+        let deep = task.join("a/b/c/d/e");
+        fs::create_dir_all(deep.parent().unwrap()).unwrap();
+        run(
+            &fixture.repo,
+            &["worktree", "add", "-q", "-b", "e", deep.to_str().unwrap()],
+        );
+        // Git ignores this folder of the first worktree, and the second
+        // worktree is in it.
+        let nested = deep.join("local.txt/nested");
+        run(
+            &fixture.repo,
+            &["worktree", "add", "-q", "-b", "n", nested.to_str().unwrap()],
+        );
+        assert_eq!(inside(&task).len(), 2);
+        assert_eq!(review_folder(&task).blocker, None);
+        fs::write(nested.join("new.rs"), b"new").unwrap();
+        assert_eq!(
+            review_folder(&task).blocker.as_deref(),
+            Some("a/b/c/d/e/local.txt/nested: 1 file is not committed")
         );
     }
 

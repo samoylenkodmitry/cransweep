@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
-use crate::checkout;
+use crate::checkout::{self, Kind};
 use crate::fsutil;
 use crate::model::{Action, Item};
 
@@ -85,17 +85,26 @@ fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progres
                 remove(path, progress, report, &mut failures);
             }
         }
-        Action::RemoveWorktree { path, repos } => {
+        Action::RemoveWorktree { path } => {
             // Other deletes can run for minutes between the scan and here.
             if let Some(reason) = checkout::review_folder(path).blocker {
                 failures.push(format!("it stays, {reason}"));
                 return failures;
             }
+            let checkouts = checkout::inside(path);
             remove(path, progress, report, &mut failures);
-            for repo in repos {
-                let repo = repo.to_string_lossy();
-                if fsutil::output("git", &["-C", &repo, "worktree", "prune"]).is_none() {
-                    log::warn!("cransweep: git worktree prune failed in {repo}");
+            // Only the records of the worktrees that went. `git worktree
+            // prune` would also drop those on a disk that is not mounted.
+            for (tree, kind) in checkouts {
+                let Kind::Worktree { repo, .. } = kind else {
+                    continue;
+                };
+                if tree.exists() || !repo.exists() {
+                    continue;
+                }
+                let folder = tree.to_string_lossy();
+                if checkout::git(&repo, &["worktree", "remove", &folder]).is_none() {
+                    log::warn!("cransweep: git keeps the record of {folder}");
                 }
             }
         }
@@ -106,6 +115,10 @@ fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progres
             }
             if let Some(reason) = checkout::review_clone(path, Some(kept)).blocker {
                 failures.push(format!("it stays, {reason}"));
+                return failures;
+            }
+            if checkout::inside(path).len() > 1 {
+                failures.push("it stays, another checkout is inside it".to_owned());
                 return failures;
             }
             remove(path, progress, report, &mut failures);
@@ -397,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_worktree_prunes_the_repository() {
+    fn remove_worktree_removes_its_record_only() {
         let dir = scratch("worktree");
         let repo = dir.join("repo");
         let tree = dir.join("tree");
@@ -418,17 +431,20 @@ mod tests {
         git(&["add", "a.txt"]);
         git(&["commit", "-q", "-m", "a"]);
         git(&["worktree", "add", "-q", tree.to_str().unwrap()]);
-        assert_eq!(git(&["worktree", "list"]).lines().count(), 2);
+        // A worktree on a disk that is not mounted has no folder now.
+        let away = dir.join("away");
+        git(&["worktree", "add", "-q", away.to_str().unwrap()]);
+        fs::rename(&away, dir.join("unmounted")).unwrap();
+        assert_eq!(git(&["worktree", "list"]).lines().count(), 3);
         let outcome = nuke(
-            &[item(Action::RemoveWorktree {
-                path: tree.clone(),
-                repos: vec![repo.clone()],
-            })],
+            &[item(Action::RemoveWorktree { path: tree.clone() })],
             &mut |_| {},
         );
         assert_eq!(outcome.deleted, 1, "{:?}", outcome.errors);
         assert!(!tree.exists());
-        assert_eq!(git(&["worktree", "list"]).lines().count(), 1);
+        let left = git(&["worktree", "list"]);
+        assert_eq!(left.lines().count(), 2, "{left}");
+        assert!(left.contains("away"), "{left}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -438,10 +454,7 @@ mod tests {
         let tree = fixture.worktree("late");
         fs::write(tree.join("late.rs"), b"written after the scan").unwrap();
         let outcome = nuke(
-            &[item(Action::RemoveWorktree {
-                path: tree.clone(),
-                repos: vec![fixture.repo.clone()],
-            })],
+            &[item(Action::RemoveWorktree { path: tree.clone() })],
             &mut |_| {},
         );
         assert_eq!(outcome.deleted, 0);

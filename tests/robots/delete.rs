@@ -99,6 +99,8 @@ fn make_fixture() -> Fixture {
     for project in [&big, &small] {
         fs::create_dir_all(project.join("target/debug")).unwrap();
         fs::write(project.join("Cargo.toml"), b"[package]\nname = \"x\"\n").unwrap();
+        // A build folder of a project outside git has no tick.
+        git(project, &["init", "-q"]);
     }
     for file in 0..SMALL_FILES {
         let dir = big.join(format!("target/debug/deps/{}", file / 200));

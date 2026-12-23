@@ -389,10 +389,17 @@ struct Checkout {
     nested: bool,
 }
 
+struct Build {
+    folder: PathBuf,
+    project: PathBuf,
+    kind: &'static str,
+    /// The project is in a git checkout.
+    in_git: bool,
+}
+
 // What the walk of the home folder found.
 struct Tree {
-    /// Build folders with their project folder and their build system.
-    builds: Vec<(PathBuf, PathBuf, &'static str)>,
+    builds: Vec<Build>,
     checkouts: Vec<Checkout>,
     /// The size of each build folder, measured by the first rule that asks.
     sizes: HashMap<PathBuf, OnceLock<Size>>,
@@ -421,7 +428,12 @@ impl Tree {
             for child in subdirs(&dir) {
                 let child_name = name(&child);
                 if let Some(kind) = build_kind(&dir, &child_name) {
-                    builds.push((child, dir.clone(), kind));
+                    builds.push(Build {
+                        folder: child,
+                        project: dir.clone(),
+                        kind,
+                        in_git: inside,
+                    });
                     continue;
                 }
                 if depth == 0 && SKIP_AT_HOME.contains(&child_name.as_str()) {
@@ -444,7 +456,7 @@ impl Tree {
         checkouts.sort_by(|a, b| a.path.cmp(&b.path));
         let sizes = builds
             .iter()
-            .map(|(folder, _, _)| (folder.clone(), OnceLock::new()))
+            .map(|build| (build.folder.clone(), OnceLock::new()))
             .collect();
         Self {
             builds,
@@ -467,7 +479,13 @@ const NPM_PACKAGES: &str = "npm packages";
 const GODOT_IMPORTS: &str = "Godot import cache";
 
 fn builds(env: &Env) -> Vec<Item> {
-    fsutil::parallel(&env.tree().builds, |(folder, project, kind)| {
+    fsutil::parallel(&env.tree().builds, |build| {
+        let Build {
+            folder,
+            project,
+            kind,
+            in_git,
+        } = build;
         if git_tracked(project, &name(folder)) {
             return None;
         }
@@ -485,6 +503,11 @@ fn builds(env: &Env) -> Vec<Item> {
         Some(if *kind == NPM_PACKAGES {
             item.optional(true)
                 .with_note("The project needs an install by its package manager afterwards.")
+        } else if !in_git {
+            // Such as the copy of a project that a test run kept.
+            item.optional(true).with_note(
+                "The project is in no git checkout. A new build can differ from this one.",
+            )
         } else {
             item
         })
@@ -579,7 +602,6 @@ fn worktrees(env: &Env) -> Vec<Item> {
             format!("{}  {}", name(repo), name(path)),
             Action::RemoveWorktree {
                 path: path.to_path_buf(),
-                repos: vec![repo.to_path_buf()],
             },
         )
         .busy(review.blocker)
@@ -715,10 +737,7 @@ fn codex_worktrees(env: &Env) -> Vec<Item> {
             "codex-worktrees",
             &key,
             format!("{key}  {}", projects.join(", ")).trim_end(),
-            Action::RemoveWorktree {
-                path: task.clone(),
-                repos,
-            },
+            Action::RemoveWorktree { path: task.clone() },
         )
         .optional(!review.only_here.is_empty())
         .busy(review.blocker.clone())
@@ -732,7 +751,7 @@ fn codex_worktrees(env: &Env) -> Vec<Item> {
 
 // The repositories whose worktrees a task folder holds.
 fn worktree_repos(folder: &Path) -> Vec<PathBuf> {
-    let mut repos: Vec<PathBuf> = checkout::inside(folder, checkout::TASK_DEPTH)
+    let mut repos: Vec<PathBuf> = checkout::inside(folder)
         .into_iter()
         .filter_map(|(_, kind)| match kind {
             Kind::Worktree { repo, .. } => Some(repo),
@@ -748,15 +767,15 @@ fn agent_scratch(env: &Env) -> Vec<Item> {
     scratch_folders(env, &fsutil::claude_scratch())
 }
 
-// The session folders under `root`: `s/<session>` and
-// `<project path with dashes>/<session>`. Other folders there have names
+// The session folders under `root`: `<project path with dashes>/<session>`,
+// and `<user>/<session>` or `s/<session>`. Other folders there have names
 // that agents chose, which other sessions can share.
 fn scratch_folders(env: &Env, root: &Path) -> Vec<Item> {
     let sessions: Vec<(String, PathBuf)> = subdirs(root)
         .into_iter()
         .filter_map(|group| {
             let project = match name(&group).as_str() {
-                "s" => "Claude session".to_owned(),
+                group if group == "s" || group == name(&env.home) => "Claude session".to_owned(),
                 project if project.starts_with('-') => project
                     .rsplit_once("-projects-")
                     .map_or(project, |(_, last)| last)
@@ -779,11 +798,12 @@ fn scratch_folders(env: &Env, root: &Path) -> Vec<Item> {
             format!("{project}  {}", short_id(&name(session))),
             Action::RemoveWorktree {
                 path: session.clone(),
-                repos: worktree_repos(session),
             },
         )
-        .busy(checkout::review_folder(session).blocker)
-        .busy(env.used_by(session))
+        .busy(
+            env.used_by(session)
+                .or_else(|| checkout::review_folder(session).blocker),
+        )
     })
 }
 
@@ -1748,6 +1768,7 @@ mod tests {
         let dirty = root.join("s/42");
         for folder in [
             "s/41",
+            &format!("{}/43", name(&fixture.root)),
             "-Users-me-projects-app/0a1b2c3d-1111-2222",
             "shared-by-agents/x",
         ] {
@@ -1761,18 +1782,13 @@ mod tests {
         );
         fs::write(tree.join("new.rs"), b"new").unwrap();
         let items = scratch_folders(&env(&fixture.root, vec![process("zsh", None)]), &root);
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 4);
+        assert_eq!(by_label(&items, "Claude session  43").busy, None);
         assert_eq!(by_label(&items, "Claude session  41").busy, None);
         assert_eq!(by_label(&items, "app  0a1b2c3d").busy, None);
         let held = by_label(&items, "Claude session  42");
         assert!(held.busy.as_deref().unwrap().contains("not committed"));
-        assert_eq!(
-            held.action,
-            Action::RemoveWorktree {
-                path: dirty,
-                repos: vec![fixture.repo.clone()]
-            }
-        );
+        assert_eq!(held.action, Action::RemoveWorktree { path: dirty });
     }
 
     #[test]
@@ -1786,6 +1802,19 @@ mod tests {
         assert!(used("git -C /a/tree status").is_some());
         assert_eq!(used("cat /a/tree2/file"), None);
         assert!(env(dir, Vec::new()).used_by(dir).is_some());
+    }
+
+    #[test]
+    fn builds_outside_git_have_no_tick() {
+        let fixture = Fixture::new("builds-git");
+        let copy = fixture.root.join("code/evidence");
+        for project in [&fixture.repo, &copy] {
+            fs::create_dir_all(project.join("target")).unwrap();
+            fs::write(project.join("Cargo.toml"), b"[package]\n").unwrap();
+        }
+        let items = builds(&env(&fixture.root, vec![process("zsh", None)]));
+        assert!(!by_label(&items, "app  Cargo target").optional);
+        assert!(by_label(&items, "evidence  Cargo target").optional);
     }
 
     #[test]
