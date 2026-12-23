@@ -4,6 +4,7 @@
 //! window shows each step.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -69,7 +70,7 @@ impl Done {
             fsutil::bytes(self.freed)
         );
         if !self.stayed.is_empty() {
-            line.push_str(&format!(" {} stayed in use.", self.stayed.len()));
+            line.push_str(&format!(" {} stayed.", self.stayed.len()));
         }
         if !self.errors.is_empty() {
             line.push_str(&format!(" {} failed.", self.errors.len()));
@@ -92,8 +93,9 @@ pub struct AppState {
     pub scanning: bool,
     /// A scan the person asked for while a delete runs.
     pub scan_waits: bool,
-    /// Items the person unticked. Every other free item is ticked.
-    pub unticked: BTreeSet<String>,
+    /// The ticks the person set or cleared. Every other free item is
+    /// ticked, unless it is optional.
+    pub ticks: BTreeMap<String, bool>,
     pub running: Option<Running>,
     /// The rules whose delete waits, in the order they run.
     pub waiting: Vec<&'static str>,
@@ -111,7 +113,7 @@ impl AppState {
             found: BTreeMap::new(),
             scanning: false,
             scan_waits: false,
-            unticked: BTreeSet::new(),
+            ticks: BTreeMap::new(),
             running: None,
             waiting: Vec::new(),
             done: BTreeMap::new(),
@@ -131,6 +133,11 @@ impl AppState {
         self.waiting.contains(&rule)
     }
 
+    /// Whether a delete of its rule would delete `item`.
+    pub fn ticked(&self, item: &Item) -> bool {
+        item.busy.is_none() && self.ticks.get(&item.id).copied().unwrap_or(!item.optional)
+    }
+
     /// The items of `rule` that a delete of the rule would delete.
     pub fn chosen(&self, rule: &str) -> Vec<&Item> {
         self.found
@@ -139,7 +146,7 @@ impl AppState {
                 found
                     .items
                     .iter()
-                    .filter(|item| item.busy.is_none() && !self.unticked.contains(&item.id))
+                    .filter(|item| self.ticked(item))
                     .collect()
             })
             .unwrap_or_default()
@@ -149,9 +156,28 @@ impl AppState {
         self.chosen(rule).iter().map(|item| item.bytes).sum()
     }
 
-    /// All a delete of every rule would free.
+    /// All a delete of every rule would free. A build folder in a worktree
+    /// that goes too counts once.
     pub fn reclaimable(&self) -> u64 {
-        self.found.keys().map(|rule| self.chosen_bytes(rule)).sum()
+        let chosen: Vec<&Item> = self
+            .found
+            .keys()
+            .flat_map(|rule| self.chosen(rule))
+            .collect();
+        let paths: BTreeSet<&Path> = chosen
+            .iter()
+            .flat_map(|item| item.paths.iter().map(PathBuf::as_path))
+            .collect();
+        let covered = |path: &PathBuf| {
+            path.ancestors()
+                .skip(1)
+                .any(|parent| paths.contains(parent))
+        };
+        chosen
+            .iter()
+            .filter(|item| item.paths.is_empty() || !item.paths.iter().all(covered))
+            .map(|item| item.bytes)
+            .sum()
     }
 
     pub fn rule_bytes(&self, rule: &str) -> u64 {
@@ -208,12 +234,10 @@ impl Store {
         self.state.as_state_flow()
     }
 
-    pub fn toggle(&self, id: &str) {
+    pub fn tick(&self, id: &str, ticked: bool) {
         self.state.update(|state| {
             let mut next = state.clone();
-            if !next.unticked.remove(id) {
-                next.unticked.insert(id.to_owned());
-            }
+            next.ticks.insert(id.to_owned(), ticked);
             next
         });
     }
@@ -224,11 +248,7 @@ impl Store {
             let mut next = state.clone();
             if let Some(found) = state.found.get(rule) {
                 for item in &found.items {
-                    if ticked {
-                        next.unticked.remove(&item.id);
-                    } else {
-                        next.unticked.insert(item.id.clone());
-                    }
+                    next.ticks.insert(item.id.clone(), ticked);
                 }
             }
             next
@@ -484,9 +504,9 @@ pub fn scan_rule(rule: &Rule, env: &Env) -> Vec<Item> {
     let mut items = (rule.find)(env);
     measure_all(&mut items);
     for item in &mut items {
+        // A change after the start of the scan is newer than `env.now`.
         if let (Some(fresh), Some(newest)) = (rule.fresh_for, item.newest)
-            && let Ok(age) = env.now.duration_since(newest)
-            && age < fresh
+            && fsutil::younger(env.now, newest, fresh)
         {
             let busy = format!("changed {}", fsutil::ago(env.now, newest));
             item.busy.get_or_insert(busy);
@@ -523,4 +543,88 @@ fn measure_all(items: &mut [Item]) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Action, Category};
+    use std::path::Path;
+
+    fn state(items: Vec<Item>) -> AppState {
+        let mut state = AppState {
+            history: History::default(),
+            ..AppState::new()
+        };
+        for item in items {
+            let rule = if item.id.starts_with("builds") {
+                "builds"
+            } else {
+                "worktrees"
+            };
+            state.found.entry(rule).or_default().items.push(item);
+        }
+        state
+    }
+
+    fn item(rule: &str, path: &str, bytes: u64) -> Item {
+        let mut item = Item::new(
+            rule,
+            path,
+            path,
+            Action::Remove(vec![Path::new(path).to_path_buf()]),
+        );
+        item.bytes = bytes;
+        item
+    }
+
+    #[test]
+    fn a_change_during_the_scan_keeps_the_item() {
+        fn find(_: &Env) -> Vec<Item> {
+            let file =
+                std::env::temp_dir().join(format!("cransweep-during-scan-{}", std::process::id()));
+            std::fs::write(&file, b"new").unwrap();
+            vec![Item::new("test", "key", "test", Action::Remove(vec![file]))]
+        }
+        let rule = Rule {
+            id: "test",
+            title: "Test",
+            category: Category::Builds,
+            icon: "",
+            about: "",
+            fresh_for: Some(Duration::from_secs(60)),
+            min_bytes: 0,
+            find,
+        };
+        let mut env = Env::read();
+        env.now = SystemTime::now() - Duration::from_secs(5);
+        let items = scan_rule(&rule, &env);
+        assert_eq!(items[0].busy.as_deref(), Some("changed just now"));
+        std::fs::remove_file(&items[0].paths[0]).unwrap();
+    }
+
+    #[test]
+    fn optional_items_wait_for_a_tick() {
+        let optional = item("worktrees", "/a/tree", 5).optional(true);
+        let mut state = state(vec![item("worktrees", "/a/other", 3), optional.clone()]);
+        assert_eq!(state.chosen_bytes("worktrees"), 3);
+        state.ticks.insert(optional.id.clone(), true);
+        assert_eq!(state.chosen_bytes("worktrees"), 8);
+        state.ticks.insert(optional.id.clone(), false);
+        assert_eq!(state.chosen_bytes("worktrees"), 3);
+        assert!(!state.ticked(&optional.busy(Some("busy".into()))));
+    }
+
+    #[test]
+    fn a_build_folder_in_a_chosen_worktree_counts_once() {
+        let tree = item("worktrees", "/a/tree", 10);
+        let mut state = state(vec![
+            tree.clone(),
+            item("builds", "/a/tree/target", 7),
+            item("builds", "/a/tree2/target", 2),
+        ]);
+        assert_eq!(state.reclaimable(), 12);
+        state.ticks.insert(tree.id, false);
+        assert_eq!(state.reclaimable(), 9);
+    }
 }

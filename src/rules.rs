@@ -3,17 +3,21 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
+use crate::checkout::{self, Kind, Progress};
 use crate::fsutil::{self, Process, name, output, subdirs, tilde};
 use crate::icons;
 use crate::model::{Action, Category, Item};
+use crate::nuke;
 
 /// What the rules read once per scan.
 pub struct Env {
     pub home: PathBuf,
     pub now: SystemTime,
     pub processes: Vec<Process>,
+    tree: OnceLock<Tree>,
 }
 
 impl Env {
@@ -23,17 +27,59 @@ impl Env {
             home: fsutil::home(),
             now,
             processes: fsutil::processes(now),
+            tree: OnceLock::new(),
         }
+    }
+
+    // The projects under home. The first rule that asks walks the folders.
+    fn tree(&self) -> &Tree {
+        self.tree.get_or_init(|| Tree::walk(&self.home))
     }
 
     fn path(&self, relative: &str) -> PathBuf {
         self.home.join(relative)
     }
 
+    // Without a list of processes nothing is known to be free.
     fn running(&self, needle: &str) -> bool {
+        self.processes.is_empty()
+            || self
+                .processes
+                .iter()
+                .any(|process| process.command.contains(needle))
+    }
+
+    fn runs_program(&self, program: &str) -> bool {
         self.processes
             .iter()
-            .any(|process| process.command.contains(needle))
+            .any(|process| process.program() == program)
+    }
+
+    // Why `dir` is in use: a process works in it, runs from it or names a
+    // path in it.
+    fn used_by(&self, dir: &Path) -> Option<String> {
+        if self.processes.is_empty() {
+            return Some("the list of processes is not known".to_owned());
+        }
+        let path = dir.to_string_lossy();
+        let names_it = |command: &str| {
+            command.match_indices(path.as_ref()).any(|(at, _)| {
+                matches!(
+                    command[at + path.len()..].chars().next(),
+                    None | Some('/' | ' ' | '"' | '\'')
+                )
+            })
+        };
+        self.processes
+            .iter()
+            .find(|process| {
+                process
+                    .folder
+                    .as_ref()
+                    .is_some_and(|folder| folder.starts_with(dir))
+                    || names_it(&process.command)
+            })
+            .map(|process| format!("{} uses it", process.program()))
     }
 
     fn first_start(&self, needle: &str) -> Option<SystemTime> {
@@ -75,8 +121,9 @@ pub const RULES: &[Rule] = &[
         title: "Build folders",
         category: Category::Builds,
         icon: icons::HAMMER,
-        about: "The target, build and .build folders of Cargo, Gradle, CMake and SwiftPM \
-                projects. The next build makes them again and takes longer once.",
+        about: "The build output of Cargo, Gradle, CMake, SwiftPM and Flutter projects, the \
+                import caches of Godot and npm packages. The next build makes them again \
+                and takes longer once.",
         fresh_for: Some(Duration::from_secs(20 * 60)),
         min_bytes: 10 * MB,
         find: builds,
@@ -86,11 +133,48 @@ pub const RULES: &[Rule] = &[
         title: "Codex worktrees",
         category: Category::Agents,
         icon: icons::AGENT,
-        about: "Worktrees that Codex made for its tasks. A worktree with a change in the \
-                last 8 hours stays. Deleting one also prunes its record in the repository.",
+        about: "Worktrees that Codex made for its tasks. A worktree stays when it changed in \
+                the last 8 hours, or when it has uncommitted files or commits on no branch.",
         fresh_for: Some(Duration::from_secs(8 * 3_600)),
         min_bytes: 0,
         find: codex_worktrees,
+    },
+    Rule {
+        id: "worktrees",
+        title: "Old git worktrees",
+        category: Category::Checkouts,
+        icon: icons::BRANCH,
+        about: "Extra checkouts that git worktree made. A branch stays in its repository when \
+                its worktree goes. Merged ones have a tick. A worktree stays when it has \
+                uncommitted files or commits on no branch, or when it changed in the last \
+                8 hours.",
+        fresh_for: Some(Duration::from_secs(8 * 3_600)),
+        min_bytes: 0,
+        find: worktrees,
+    },
+    Rule {
+        id: "clones",
+        title: "Duplicate clones",
+        category: Category::Checkouts,
+        icon: icons::COPY,
+        about: "Second clones of a repository that has another clone on this Mac. One stays \
+                when it has uncommitted files, stashes or commits that are not pushed. \
+                None has a tick, so pick the ones you no longer need.",
+        fresh_for: Some(Duration::from_secs(24 * 3_600)),
+        min_bytes: 0,
+        find: clones,
+    },
+    Rule {
+        id: "agent-scratch",
+        title: "Agent scratch folders",
+        category: Category::Agents,
+        icon: icons::AGENT,
+        about: "Temporary files that Claude Code sessions leave in /private/tmp. A folder \
+                stays for a day after its last change. It also stays while a checkout in it \
+                has work that is not saved.",
+        fresh_for: Some(Duration::from_secs(24 * 3_600)),
+        min_bytes: MB,
+        find: agent_scratch,
     },
     Rule {
         id: "ci",
@@ -142,8 +226,8 @@ pub const RULES: &[Rule] = &[
         title: "Package manager caches",
         category: Category::Caches,
         icon: icons::PACKAGE,
-        about: "Downloads that uv, npm, bun and Homebrew keep. The next install downloads \
-                them again.",
+        about: "Files that uv, npm, bun, Homebrew, the GitHub CLI and the Dart analyzer \
+                keep. The tools download or compute them again.",
         fresh_for: Some(Duration::from_secs(10 * 60)),
         min_bytes: 50 * MB,
         find: package_caches,
@@ -161,11 +245,11 @@ pub const RULES: &[Rule] = &[
     },
     Rule {
         id: "gradle",
-        title: "Old Gradle versions",
+        title: "Gradle caches",
         category: Category::Toolchains,
         icon: icons::LAYERS,
-        about: "Gradle caches and distributions of versions that no daemon uses. The two \
-                newest versions stay. A project on an old version downloads it again.",
+        about: "Build results, daemon logs and versions other than the two newest. Gradle \
+                makes or downloads them again. Its downloaded dependencies have no tick.",
         fresh_for: Some(Duration::from_secs(20 * 60)),
         min_bytes: MB,
         find: gradle,
@@ -182,12 +266,24 @@ pub const RULES: &[Rule] = &[
         find: rust_toolchains,
     },
     Rule {
+        id: "ides",
+        title: "Old IDE versions",
+        category: Category::Toolchains,
+        icon: icons::CODE,
+        about: "Settings, plugins and logs of Android Studio and JetBrains versions that have \
+                a newer version here and are not installed any more.",
+        fresh_for: Some(Duration::from_secs(7 * 24 * 3_600)),
+        min_bytes: MB,
+        find: old_ides,
+    },
+    Rule {
         id: "xcode",
         title: "Xcode leftovers",
         category: Category::Xcode,
         icon: icons::PHONE,
-        about: "DerivedData, simulator runtimes with no simulator, data of deleted \
-                simulators and old device support files. Xcode makes or downloads them again.",
+        about: "DerivedData, compiled Clang modules, simulator runtimes with no simulator, \
+                data of deleted simulators and old device support files. Xcode makes or \
+                downloads them again.",
         fresh_for: Some(Duration::from_secs(20 * 60)),
         min_bytes: MB,
         find: xcode,
@@ -197,8 +293,8 @@ pub const RULES: &[Rule] = &[
         title: "Android SDK extras",
         category: Category::Android,
         icon: icons::ANDROID,
-        about: "NDK versions older than the two newest and system images that no emulator \
-                uses. The SDK manager downloads them again.",
+        about: "NDK and build tools versions older than the two newest and system images \
+                that no emulator uses. The SDK manager downloads them again.",
         fresh_for: None,
         min_bytes: MB,
         find: android,
@@ -213,7 +309,7 @@ pub fn rule(id: &str) -> Option<&'static Rule> {
 /// separated list in `CRANSWEEP_RULES` names. The delete robot keeps the
 /// other rules, and the data they would find, out of its window.
 pub fn active() -> &'static [Rule] {
-    static ACTIVE: std::sync::OnceLock<Vec<Rule>> = std::sync::OnceLock::new();
+    static ACTIVE: OnceLock<Vec<Rule>> = OnceLock::new();
     ACTIVE.get_or_init(|| match std::env::var("CRANSWEEP_RULES") {
         Ok(list) => {
             let ids: Vec<&str> = list.split(',').map(str::trim).collect();
@@ -227,7 +323,7 @@ pub fn active() -> &'static [Rule] {
     })
 }
 
-// ---- Build folders -------------------------------------------------------
+// ---- Projects ------------------------------------------------------------
 
 // Folders under home that hold no projects of the person, hold downloads
 // that other rules own, or that macOS guards with a privacy prompt: a read
@@ -269,62 +365,142 @@ const HIDDEN_ALLOWED: &[&str] = &[".codex", ".gemini", ".claude", ".worktrees"];
 const SKIP_ANYWHERE: &[&str] = &["node_modules", ".git", ".svn", ".hg"];
 const MAX_DEPTH: usize = 8;
 
-fn builds(env: &Env) -> Vec<Item> {
-    let mut found = Vec::new();
-    let mut stack = vec![(env.home.clone(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        for child in subdirs(&dir) {
-            let child_name = name(&child);
-            if let Some(kind) = build_kind(&dir, &child_name) {
-                if !git_tracked(&dir, &child_name) {
-                    let project = name(&dir);
-                    found.push(
-                        Item::new(
-                            "builds",
-                            &child.to_string_lossy(),
-                            format!("{project}  {kind}"),
-                            Action::Remove(vec![child.clone()]),
-                        )
-                        .with_detail(tilde(&child)),
-                    );
-                }
-                continue;
-            }
-            if depth == 0 && SKIP_AT_HOME.contains(&child_name.as_str()) {
-                continue;
-            }
-            if SKIP_ANYWHERE.contains(&child_name.as_str()) {
-                continue;
-            }
-            if child_name.starts_with('.') && !HIDDEN_ALLOWED.contains(&child_name.as_str()) {
-                continue;
-            }
-            if child_name.ends_with(".app") || child_name.ends_with(".photoslibrary") {
-                continue;
-            }
-            if depth + 1 < MAX_DEPTH {
-                stack.push((child, depth + 1));
-            }
-        }
-    }
-    found
+// A folder with a `.git` entry.
+struct Checkout {
+    path: PathBuf,
+    kind: Kind,
+    /// Another checkout holds it.
+    nested: bool,
 }
 
-// The build system whose output a folder named `child` in `parent` is.
-fn build_kind(parent: &Path, child: &str) -> Option<&'static str> {
+// What the walk of the home folder found.
+struct Tree {
+    /// Build folders with their project folder and their build system.
+    builds: Vec<(PathBuf, PathBuf, &'static str)>,
+    checkouts: Vec<Checkout>,
+}
+
+impl Tree {
+    fn walk(home: &Path) -> Self {
+        let mut builds = Vec::new();
+        let mut checkouts = Vec::new();
+        let mut stack = vec![(home.to_path_buf(), 0usize, false)];
+        while let Some((dir, depth, nested)) = stack.pop() {
+            // A home folder in git, for dotfiles, is no project.
+            let kind = if depth > 0 {
+                checkout::kind(&dir)
+            } else {
+                None
+            };
+            let inside = nested || kind.is_some();
+            if let Some(kind) = kind {
+                checkouts.push(Checkout {
+                    path: dir.clone(),
+                    kind,
+                    nested,
+                });
+            }
+            for child in subdirs(&dir) {
+                let child_name = name(&child);
+                if let Some(kind) = build_kind(&dir, &child_name) {
+                    builds.push((child, dir.clone(), kind));
+                    continue;
+                }
+                if depth == 0 && SKIP_AT_HOME.contains(&child_name.as_str()) {
+                    continue;
+                }
+                if SKIP_ANYWHERE.contains(&child_name.as_str()) {
+                    continue;
+                }
+                if child_name.starts_with('.') && !HIDDEN_ALLOWED.contains(&child_name.as_str()) {
+                    continue;
+                }
+                if child_name.ends_with(".app") || child_name.ends_with(".photoslibrary") {
+                    continue;
+                }
+                if depth + 1 < MAX_DEPTH {
+                    stack.push((child, depth + 1, inside));
+                }
+            }
+        }
+        checkouts.sort_by(|a, b| a.path.cmp(&b.path));
+        Self { builds, checkouts }
+    }
+
+    // Whether a checkout other than `dir` is inside `dir`.
+    fn holds_checkout(&self, dir: &Path) -> bool {
+        self.checkouts
+            .iter()
+            .any(|other| other.path != dir && other.path.starts_with(dir))
+    }
+}
+
+// ---- Build folders -------------------------------------------------------
+
+const NPM_PACKAGES: &str = "npm packages";
+const GODOT_IMPORTS: &str = "Godot import cache";
+
+fn builds(env: &Env) -> Vec<Item> {
+    fsutil::parallel(&env.tree().builds, |(folder, project, kind)| {
+        if git_tracked(project, &name(folder)) {
+            return None;
+        }
+        let editor =
+            (*kind == GODOT_IMPORTS && env.running("Godot")).then(|| "Godot is running".to_owned());
+        let item = Item::new(
+            "builds",
+            &folder.to_string_lossy(),
+            format!("{}  {kind}", name(project)),
+            Action::Remove(vec![folder.clone()]),
+        )
+        .with_detail(tilde(folder))
+        .busy(editor)
+        .busy(env.used_by(folder));
+        Some(if *kind == NPM_PACKAGES {
+            item.optional(true)
+                .with_note("The project needs an install by its package manager afterwards.")
+        } else {
+            item
+        })
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The build system whose output a folder named `child` in `parent` is.
+pub fn build_kind(parent: &Path, child: &str) -> Option<&'static str> {
     let has = |file: &str| parent.join(file).is_file();
+    let gradle = || {
+        has("build.gradle")
+            || has("build.gradle.kts")
+            || has("settings.gradle")
+            || has("settings.gradle.kts")
+    };
     match child {
         "target" if has("Cargo.toml") => Some("Cargo target"),
-        "build"
-            if has("build.gradle")
-                || has("build.gradle.kts")
-                || has("settings.gradle")
-                || has("settings.gradle.kts") =>
-        {
-            Some("Gradle build")
-        }
+        "build" if has("pubspec.yaml") => Some("Flutter build"),
+        ".dart_tool" if has("pubspec.yaml") => Some("Dart tool folder"),
+        "build" if gradle() => Some("Gradle build"),
+        ".cxx" if gradle() => Some("Android native build"),
         "build" if has("CMakeLists.txt") => Some("CMake build"),
         ".build" if has("Package.swift") => Some("SwiftPM build"),
+        ".godot" if has("project.godot") => Some(GODOT_IMPORTS),
+        // Without a lock file an install can bring other versions.
+        "node_modules"
+            if has("package.json")
+                && [
+                    "package-lock.json",
+                    "pnpm-lock.yaml",
+                    "yarn.lock",
+                    "bun.lock",
+                    "bun.lockb",
+                ]
+                .into_iter()
+                .any(has) =>
+        {
+            Some(NPM_PACKAGES)
+        }
         _ => None,
     }
 }
@@ -332,50 +508,255 @@ fn build_kind(parent: &Path, child: &str) -> Option<&'static str> {
 // Whether git tracks files in `parent/child`: then the folder is source,
 // such as the build scripts of the Flutter engine.
 fn git_tracked(parent: &Path, child: &str) -> bool {
-    let parent = parent.to_string_lossy();
-    output("git", &["-C", &parent, "ls-files", "--", child])
+    checkout::git(parent, &["ls-files", "--", child])
         .is_some_and(|listed| !listed.trim().is_empty())
 }
 
-// ---- Codex worktrees -----------------------------------------------------
+// ---- Worktrees and clones ------------------------------------------------
 
-fn codex_worktrees(env: &Env) -> Vec<Item> {
-    subdirs(&env.path(".codex/worktrees"))
-        .into_iter()
-        .map(|worktree| {
-            let repos = worktree_repos(&worktree);
-            let label = name(&worktree);
-            Item::new(
-                "codex-worktrees",
-                &label,
-                label.clone(),
-                Action::RemoveWorktree {
-                    path: worktree,
-                    repos,
-                },
+const CODEX_WORKTREES: &str = ".codex/worktrees";
+
+fn worktrees(env: &Env) -> Vec<Item> {
+    let codex = env.path(CODEX_WORKTREES);
+    let trees: Vec<(&Path, &Path, &Path)> = env
+        .tree()
+        .checkouts
+        .iter()
+        .filter(|checkout| !checkout.path.starts_with(&codex))
+        .filter(|checkout| nuke::guard(&checkout.path).is_ok())
+        .filter_map(|checkout| match &checkout.kind {
+            Kind::Worktree { gitdir, repo } => {
+                Some((checkout.path.as_path(), gitdir.as_path(), repo.as_path()))
+            }
+            Kind::Clone => None,
+        })
+        .collect();
+    fsutil::parallel(&trees, |(path, gitdir, repo)| {
+        let review = checkout::review_worktree(path, gitdir, repo);
+        let holds = env
+            .tree()
+            .holds_checkout(path)
+            .then(|| "another checkout is inside it".to_owned());
+        let mut notes = Vec::new();
+        let mut optional = !review.only_here.is_empty();
+        if review.blocker.is_none() {
+            let branch = checkout::branch(path);
+            let progress = checkout::progress(path);
+            optional |=
+                branch.is_none() || !matches!(progress, Progress::Merged { .. } | Progress::Gone);
+            notes.push(branch_note(branch.as_deref(), &progress));
+            notes.extend(review.note());
+        }
+        let item = Item::new(
+            "worktrees",
+            &path.to_string_lossy(),
+            format!("{}  {}", name(repo), name(path)),
+            Action::RemoveWorktree {
+                path: path.to_path_buf(),
+                repos: vec![repo.to_path_buf()],
+            },
+        )
+        .busy(review.blocker)
+        .busy(holds)
+        .busy(env.used_by(path))
+        .optional(optional);
+        if notes.is_empty() {
+            item
+        } else {
+            item.with_note(notes.join(" "))
+        }
+    })
+}
+
+// What happens to the commits of a worktree that goes.
+fn branch_note(branch: Option<&str>, progress: &Progress) -> String {
+    let state = match progress {
+        Progress::Merged { main } => format!("{main} has all its commits"),
+        Progress::Gone => "the server deleted it after a push".to_owned(),
+        Progress::Ahead { main, commits: 1 } => format!("{main} lacks 1 of its commits"),
+        Progress::Ahead { main, commits } => format!("{main} lacks {commits} of its commits"),
+        Progress::Unknown => "there is no main branch to compare with".to_owned(),
+    };
+    match branch {
+        Some(branch) => format!("Branch {branch} stays in the repository: {state}."),
+        None => format!("No branch is checked out: {state}."),
+    }
+}
+
+// Clones of one repository, the one that stays first: the one with the most
+// worktrees, then the one whose HEAD moved last.
+fn clones(env: &Env) -> Vec<Item> {
+    let tree = env.tree();
+    let all: Vec<&Path> = tree
+        .checkouts
+        .iter()
+        .filter(|checkout| checkout.kind == Kind::Clone)
+        .map(|checkout| checkout.path.as_path())
+        .collect();
+    let lenders = object_lenders(&all);
+    let own: Vec<&Path> = tree
+        .checkouts
+        .iter()
+        // A clone inside another checkout is a dependency of it.
+        .filter(|checkout| checkout.kind == Kind::Clone && !checkout.nested)
+        .map(|checkout| checkout.path.as_path())
+        .collect();
+    let mut groups: std::collections::BTreeMap<String, Vec<&Path>> = Default::default();
+    for (path, origin) in own
+        .iter()
+        .zip(fsutil::parallel(&own, |path| checkout::origin(path)))
+    {
+        if let Some(origin) = origin {
+            groups.entry(origin).or_default().push(path);
+        }
+    }
+    let mut pairs = Vec::new();
+    for (origin, mut paths) in groups {
+        paths.sort_by_key(|path| {
+            let git = path.join(".git");
+            let moved = fs::metadata(git.join("logs/HEAD"))
+                .and_then(|meta| meta.modified())
+                .ok();
+            std::cmp::Reverse((subdirs(&git.join("worktrees")).len(), moved))
+        });
+        let kept = paths.remove(0);
+        pairs.extend(
+            paths
+                .into_iter()
+                .filter(|path| nuke::guard(path).is_ok())
+                .map(|path| (origin.clone(), path, kept)),
+        );
+    }
+    fsutil::parallel(&pairs, |(origin, path, kept)| {
+        let review = checkout::review_clone(path, Some(kept));
+        let holds = tree
+            .holds_checkout(path)
+            .then(|| "another checkout is inside it".to_owned());
+        let lends = lenders
+            .iter()
+            .any(|lender| lender.starts_with(path))
+            .then(|| "another clone reads its objects".to_owned());
+        let mut note = format!("{} stays. Both are clones of {origin}.", tilde(kept));
+        if let Some(files) = review.note() {
+            note.push(' ');
+            note.push_str(&files);
+        }
+        Item::new(
+            "clones",
+            &path.to_string_lossy(),
+            format!("{}  second clone", name(path)),
+            Action::RemoveClone {
+                path: path.to_path_buf(),
+                kept: kept.to_path_buf(),
+            },
+        )
+        .busy(review.blocker)
+        .busy(holds)
+        .busy(lends)
+        .busy(env.used_by(path))
+        .optional(true)
+        .with_note(note)
+    })
+}
+
+// The object folders that `clones` read from other repositories, which
+// `git clone --shared` and `--reference` set up.
+fn object_lenders(clones: &[&Path]) -> Vec<PathBuf> {
+    clones
+        .iter()
+        .filter_map(|clone| {
+            let objects = clone.join(".git/objects");
+            let text = fs::read_to_string(objects.join("info/alternates")).ok()?;
+            Some(
+                text.lines()
+                    .filter_map(|line| objects.join(line.trim()).canonicalize().ok())
+                    .collect::<Vec<_>>(),
             )
         })
+        .flatten()
         .collect()
 }
 
-// The repositories whose worktrees a Codex task folder holds: the folder
-// itself or the folders in it can be worktrees.
+// ---- Agents --------------------------------------------------------------
+
+fn codex_worktrees(env: &Env) -> Vec<Item> {
+    fsutil::parallel(&subdirs(&env.path(CODEX_WORKTREES)), |task| {
+        let review = checkout::review_folder(task);
+        let label = name(task);
+        let item = Item::new(
+            "codex-worktrees",
+            &label,
+            label.clone(),
+            Action::RemoveWorktree {
+                path: task.clone(),
+                repos: worktree_repos(task),
+            },
+        )
+        .optional(!review.only_here.is_empty())
+        .busy(review.blocker.clone())
+        .busy(env.used_by(task));
+        match review.note() {
+            Some(note) => item.with_note(note),
+            None => item,
+        }
+    })
+}
+
+// The repositories whose worktrees a task folder holds.
 fn worktree_repos(folder: &Path) -> Vec<PathBuf> {
-    let mut candidates = vec![folder.join(".git")];
-    candidates.extend(subdirs(folder).into_iter().map(|dir| dir.join(".git")));
-    let mut repos: Vec<PathBuf> = candidates
-        .iter()
-        .filter_map(|git| fs::read_to_string(git).ok())
-        .filter_map(|text| {
-            let gitdir = text.trim().strip_prefix("gitdir:")?.trim().to_owned();
-            let gitdir = PathBuf::from(gitdir);
-            // <repo>/.git/worktrees/<name>
-            Some(gitdir.parent()?.parent()?.parent()?.to_path_buf())
+    let mut repos: Vec<PathBuf> = checkout::inside(folder, checkout::TASK_DEPTH)
+        .into_iter()
+        .filter_map(|(_, kind)| match kind {
+            Kind::Worktree { repo, .. } => Some(repo),
+            Kind::Clone => None,
         })
         .collect();
     repos.sort();
     repos.dedup();
     repos
+}
+
+fn agent_scratch(env: &Env) -> Vec<Item> {
+    scratch_folders(env, &fsutil::claude_scratch())
+}
+
+// The session folders under `root`: `s/<session>` and
+// `<project path with dashes>/<session>`. Other folders there have names
+// that agents chose, which other sessions can share.
+fn scratch_folders(env: &Env, root: &Path) -> Vec<Item> {
+    let sessions: Vec<(String, PathBuf)> = subdirs(root)
+        .into_iter()
+        .filter_map(|group| {
+            let project = match name(&group).as_str() {
+                "s" => "Claude session".to_owned(),
+                project if project.starts_with('-') => project
+                    .rsplit_once("-projects-")
+                    .map_or(project, |(_, last)| last)
+                    .trim_start_matches('-')
+                    .to_owned(),
+                _ => return None,
+            };
+            Some((project, group))
+        })
+        .flat_map(|(project, group)| {
+            subdirs(&group)
+                .into_iter()
+                .map(move |session| (project.clone(), session))
+        })
+        .collect();
+    fsutil::parallel(&sessions, |(project, session)| {
+        Item::new(
+            "agent-scratch",
+            &session.to_string_lossy(),
+            format!("{project}  {}", short_id(&name(session))),
+            Action::RemoveWorktree {
+                path: session.clone(),
+                repos: worktree_repos(session),
+            },
+        )
+        .busy(checkout::review_folder(session).blocker)
+        .busy(env.used_by(session))
+    })
 }
 
 // ---- CI ------------------------------------------------------------------
@@ -474,10 +855,7 @@ fn browser_clones(env: &Env) -> Vec<Item> {
                 (Some(_), None, _) => false,
                 // An app Cransweep does not know: its process can't be
                 // told, so copies of the last day stay.
-                (None, None, Some(made)) => env
-                    .now
-                    .duration_since(made)
-                    .is_ok_and(|age| age < UNKNOWN_APP_KEEPS),
+                (None, None, Some(made)) => fsutil::younger(env.now, made, UNKNOWN_APP_KEEPS),
                 (None, None, None) => true,
             };
             if in_use {
@@ -683,13 +1061,20 @@ fn app_name(needle: &str) -> &str {
 
 fn package_caches(env: &Env) -> Vec<Item> {
     let mut found = Vec::new();
-    let tools: [(&str, &str, &str, Option<Vec<&str>>); 4] = [
+    let tools: [(&str, &str, &str, Option<Vec<&str>>); 6] = [
         ("uv", ".cache/uv", "uv ", Some(vec!["uv", "cache", "clean"])),
         ("npm", ".npm/_cacache", "npm ", None),
         ("bun", ".bun/install/cache", "bun ", None),
         // Only the download folder: `brew cleanup` would also delete old
         // installed versions.
         ("Homebrew", "Library/Caches/Homebrew", "brew ", None),
+        ("gh", ".cache/gh", "/gh ", None),
+        (
+            "Dart analyzer",
+            ".dartServer/.analysis-driver",
+            "analysis_server",
+            None,
+        ),
     ];
     for (tool, relative, needle, command) in tools {
         let path = env.path(relative);
@@ -700,7 +1085,13 @@ fn package_caches(env: &Env) -> Vec<Item> {
             Some(command) => Action::Run(command.into_iter().map(str::to_owned).collect()),
             None => Action::Remove(vec![path.clone()]),
         };
-        let busy = env.running(needle).then(|| format!("{tool} is running"));
+        let program = if tool == "Dart analyzer" {
+            "dart"
+        } else {
+            tool
+        };
+        let busy = (env.running(needle) || env.runs_program(program))
+            .then(|| format!("{program} is running"));
         found.push(
             Item::new("package-caches", tool, format!("{tool} cache"), action)
                 .measured(vec![path])
@@ -757,7 +1148,7 @@ fn gradle(env: &Env) -> Vec<Item> {
         .take(2)
         .map(|(_, version)| version.clone())
         .collect();
-    versions
+    let mut found: Vec<Item> = versions
         .into_iter()
         .filter(|(_, version)| !newest.contains(version))
         .map(|(_, version)| {
@@ -783,8 +1174,35 @@ fn gradle(env: &Env) -> Vec<Item> {
             )
             .busy(busy)
         })
-        .collect()
+        .collect();
+    let busy = env
+        .running("org.gradle.")
+        .then(|| "Gradle is running".to_owned());
+    for (relative, label) in [
+        (".gradle/caches/build-cache-1", "Results of earlier builds"),
+        (".gradle/daemon", "Daemon logs"),
+        (".gradle/.tmp", "Temporary files"),
+        (GRADLE_DEPENDENCIES, "Downloaded dependencies"),
+    ] {
+        let path = env.path(relative);
+        if !path.is_dir() {
+            continue;
+        }
+        let item =
+            Item::new("gradle", relative, label, Action::Remove(vec![path])).busy(busy.clone());
+        found.push(if relative == GRADLE_DEPENDENCIES {
+            item.optional(true).with_note(
+                "Each project downloads its dependencies again, which needs a network and \
+                 the logins of private servers.",
+            )
+        } else {
+            item
+        });
+    }
+    found
 }
+
+const GRADLE_DEPENDENCIES: &str = ".gradle/caches/modules-2";
 
 // ---- Rust toolchains -----------------------------------------------------
 
@@ -891,6 +1309,79 @@ fn pinned_toolchains(env: &Env) -> Vec<String> {
     pins
 }
 
+// ---- IDEs ----------------------------------------------------------------
+
+fn old_ides(env: &Env) -> Vec<Item> {
+    let apps = [PathBuf::from("/Applications"), env.path("Applications")];
+    old_ide_folders(env, &installed_ides(&apps))
+}
+
+// The names of the settings folders that the installed IDEs use, such as
+// AndroidStudio2026.2.3.
+fn installed_ides(apps: &[PathBuf]) -> Vec<String> {
+    const KEY: &str = "\"dataDirectoryName\"";
+    apps.iter()
+        .flat_map(|folder| subdirs(folder))
+        .filter_map(|app| fs::read_to_string(app.join("Contents/Resources/product-info.json")).ok())
+        .flat_map(|text| {
+            text.split(KEY)
+                .skip(1)
+                .filter_map(|rest| rest.split('"').nth(1).map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn old_ide_folders(env: &Env, installed: &[String]) -> Vec<Item> {
+    let mut found = Vec::new();
+    for vendor in ["Google", "JetBrains"] {
+        let settings = env.path(&format!("Library/Application Support/{vendor}"));
+        let versions: Vec<(String, Vec<u64>, PathBuf)> = subdirs(&settings)
+            .into_iter()
+            .filter_map(|folder| {
+                let (product, version) = ide_version(&name(&folder))?;
+                Some((product, version, folder))
+            })
+            .collect();
+        for (product, version, folder) in &versions {
+            let folder_name = name(folder);
+            let newer = versions
+                .iter()
+                .any(|(other, newer, _)| other == product && newer > version);
+            if !newer || installed.contains(&folder_name) {
+                continue;
+            }
+            let mut paths = vec![folder.clone()];
+            let logs = env.path(&format!("Library/Logs/{vendor}/{folder_name}"));
+            if logs.is_dir() {
+                paths.push(logs);
+            }
+            found.push(
+                Item::new(
+                    "ides",
+                    &folder_name,
+                    folder_name.clone(),
+                    Action::Remove(paths),
+                )
+                .busy(env.used_by(folder))
+                .optional(true)
+                .with_note("It can hold scratch files that the newer version did not import."),
+            );
+        }
+    }
+    found
+}
+
+// The product and the version in the name of a settings folder.
+fn ide_version(folder: &str) -> Option<(String, Vec<u64>)> {
+    let digits = folder.find(|c: char| c.is_ascii_digit())?;
+    let (product, version) = folder.split_at(digits);
+    let valid = !product.is_empty()
+        && version.contains('.')
+        && version.chars().all(|c| c.is_ascii_digit() || c == '.');
+    valid.then(|| (product.to_owned(), version_key(version)))
+}
+
 // ---- Xcode ---------------------------------------------------------------
 
 fn xcode(env: &Env) -> Vec<Item> {
@@ -934,6 +1425,20 @@ fn xcode(env: &Env) -> Vec<Item> {
                 label,
                 Action::Remove(vec![device]),
             ));
+        }
+    }
+    if let Some(cache) = output("getconf", &["DARWIN_USER_CACHE_DIR"]) {
+        let modules = Path::new(cache.trim()).join("clang/ModuleCache");
+        if modules.is_dir() {
+            found.push(
+                Item::new(
+                    "xcode",
+                    "clang-modules",
+                    "Compiled Clang modules",
+                    Action::Remove(vec![modules]),
+                )
+                .busy(xcode_running.then(|| "Xcode is running".to_owned())),
+            );
         }
     }
     found.extend(simulator_items());
@@ -1015,17 +1520,23 @@ fn simulator_items() -> Vec<Item> {
 fn android(env: &Env) -> Vec<Item> {
     let sdk = env.path("Library/Android/sdk");
     let mut found = Vec::new();
-    let mut ndks = subdirs(&sdk.join("ndk"));
-    ndks.sort_by_key(|dir| version_key(&name(dir)));
-    let old = ndks.len().saturating_sub(2);
-    for ndk in ndks.into_iter().take(old) {
-        let label = format!("NDK {}", name(&ndk));
-        found.push(Item::new(
-            "android",
-            &label,
-            label.clone(),
-            Action::Remove(vec![ndk]),
-        ));
+    for (folder, title) in [("ndk", "NDK"), ("build-tools", "Build tools")] {
+        let mut versions = subdirs(&sdk.join(folder));
+        versions.sort_by_key(|dir| version_key(&name(dir)));
+        let old = versions.len().saturating_sub(2);
+        for version in versions.into_iter().take(old) {
+            let label = format!("{title} {}", name(&version));
+            let busy = env.used_by(&version);
+            found.push(
+                Item::new(
+                    "android",
+                    &label,
+                    label.clone(),
+                    Action::Remove(vec![version]),
+                )
+                .busy(busy),
+            );
+        }
     }
     let used = avd_images(env);
     let emulator = env
@@ -1073,6 +1584,7 @@ fn avd_images(env: &Env) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkout::tests::Fixture;
 
     #[test]
     fn metal_archives_keep_the_last_day() {
@@ -1093,6 +1605,206 @@ mod tests {
         );
         assert_eq!(kept, 0);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn env(home: &Path, processes: Vec<Process>) -> Env {
+        Env {
+            home: home.to_path_buf(),
+            now: SystemTime::now(),
+            processes,
+            tree: OnceLock::new(),
+        }
+    }
+
+    fn process(command: &str, folder: Option<&Path>) -> Process {
+        Process {
+            started: SystemTime::now(),
+            command: command.to_owned(),
+            folder: folder.map(Path::to_path_buf),
+        }
+    }
+
+    fn by_label<'a>(items: &'a [Item], label: &str) -> &'a Item {
+        items
+            .iter()
+            .find(|item| item.label == label)
+            .unwrap_or_else(|| panic!("no {label} in {items:#?}"))
+    }
+
+    #[test]
+    fn worktrees_get_a_tick_only_when_merged() {
+        let fixture = Fixture::new("rule-worktrees");
+        fixture.worktree("merged");
+        let ahead = fixture.worktree("ahead");
+        checkout::tests::commit(&ahead, "more");
+        let dirty = fixture.worktree("dirty");
+        fs::write(dirty.join("new.rs"), b"new").unwrap();
+        let secret = fixture.worktree("secret");
+        fs::write(secret.join("release.key"), b"key").unwrap();
+        let used = fixture.worktree("used");
+        let detached = fixture.worktree("detached");
+        checkout::tests::run(&detached, &["checkout", "-q", "--detach"]);
+        let shell = process("-zsh", Some(&used.join("src")));
+        let items = worktrees(&env(&fixture.root, vec![shell]));
+        assert_eq!(items.len(), 6);
+        let state = |label: &str| {
+            let item = by_label(&items, &format!("app  {label}"));
+            (item.busy.clone(), item.optional)
+        };
+        assert_eq!(state("merged"), (None, false));
+        assert_eq!(state("ahead"), (None, true));
+        assert_eq!(state("secret"), (None, true));
+        assert_eq!(state("detached"), (None, true));
+        assert_eq!(state("dirty").0.as_deref(), Some("1 file is not committed"));
+        assert_eq!(state("used").0.as_deref(), Some("-zsh uses it"));
+        let note = by_label(&items, "app  secret").note.clone().unwrap();
+        assert!(note.contains("release.key"), "{note}");
+        // The repository itself is no worktree and has no second clone.
+        assert!(clones(&env(&fixture.root, vec![process("zsh", None)])).is_empty());
+    }
+
+    #[test]
+    fn a_second_clone_is_found_and_the_busy_one_stays() {
+        let fixture = Fixture::new("rule-clones");
+        fixture.worktree("tree");
+        let address = "https://example.com/owner/app.git";
+        let origin = fixture.root.join("origin.git");
+        let copy = fixture.root.join("code/copy");
+        checkout::tests::run(
+            &fixture.root,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                copy.to_str().unwrap(),
+            ],
+        );
+        for clone in [&fixture.repo, &copy] {
+            checkout::tests::run(clone, &["remote", "set-url", "origin", address]);
+        }
+        let processes = vec![process("zsh", None)];
+        let items = clones(&env(&fixture.root, processes.clone()));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].busy, None);
+        assert!(items[0].optional);
+        assert_eq!(
+            items[0].action,
+            Action::RemoveClone {
+                path: copy.clone(),
+                kept: fixture.repo.clone()
+            }
+        );
+        // A third clone that reads the objects of the copy holds it.
+        let shared = fixture.root.join("code/shared");
+        checkout::tests::run(
+            &fixture.root,
+            &[
+                "clone",
+                "-q",
+                "--shared",
+                copy.to_str().unwrap(),
+                shared.to_str().unwrap(),
+            ],
+        );
+        let items = clones(&env(&fixture.root, processes));
+        assert_eq!(
+            items[0].busy.as_deref(),
+            Some("another clone reads its objects")
+        );
+    }
+
+    #[test]
+    fn scratch_folders_are_session_folders_only() {
+        let fixture = Fixture::new("rule-scratch");
+        let root = fixture.root.join("scratch");
+        let dirty = root.join("s/42");
+        for folder in [
+            "s/41",
+            "-Users-me-projects-app/0a1b2c3d-1111-2222",
+            "shared-by-agents/x",
+        ] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        fs::create_dir_all(&dirty).unwrap();
+        let tree = dirty.join("scratchpad");
+        checkout::tests::run(
+            &fixture.repo,
+            &["worktree", "add", "-q", "-b", "x", tree.to_str().unwrap()],
+        );
+        fs::write(tree.join("new.rs"), b"new").unwrap();
+        let items = scratch_folders(&env(&fixture.root, vec![process("zsh", None)]), &root);
+        assert_eq!(items.len(), 3);
+        assert_eq!(by_label(&items, "Claude session  41").busy, None);
+        assert_eq!(by_label(&items, "app  0a1b2c3d").busy, None);
+        let held = by_label(&items, "Claude session  42");
+        assert!(held.busy.as_deref().unwrap().contains("not committed"));
+        assert_eq!(
+            held.action,
+            Action::RemoveWorktree {
+                path: dirty,
+                repos: vec![fixture.repo.clone()]
+            }
+        );
+    }
+
+    #[test]
+    fn a_process_uses_the_folder_it_names() {
+        let dir = Path::new("/a/tree");
+        let used = |command: &str| env(dir, vec![process(command, None)]).used_by(dir);
+        assert_eq!(
+            used("/a/tree/target/debug/app --x").as_deref(),
+            Some("app uses it")
+        );
+        assert!(used("git -C /a/tree status").is_some());
+        assert_eq!(used("cat /a/tree2/file"), None);
+        assert!(env(dir, Vec::new()).used_by(dir).is_some());
+    }
+
+    #[test]
+    fn builds_need_their_project_file() {
+        let fixture = Fixture::new("build-kinds");
+        let dir = &fixture.root;
+        for child in ["build", ".dart_tool", ".cxx", ".godot", "node_modules"] {
+            assert_eq!(build_kind(dir, child), None, "{child}");
+        }
+        for file in ["pubspec.yaml", "project.godot", "package.json"] {
+            fs::write(dir.join(file), b"").unwrap();
+        }
+        assert_eq!(build_kind(dir, "build"), Some("Flutter build"));
+        assert_eq!(build_kind(dir, ".dart_tool"), Some("Dart tool folder"));
+        assert_eq!(build_kind(dir, ".godot"), Some(GODOT_IMPORTS));
+        assert_eq!(build_kind(dir, "node_modules"), None);
+        fs::write(dir.join("package-lock.json"), b"").unwrap();
+        assert_eq!(build_kind(dir, "node_modules"), Some(NPM_PACKAGES));
+    }
+
+    #[test]
+    fn old_ides_need_a_newer_version_and_no_app() {
+        let fixture = Fixture::new("ides");
+        let home = &fixture.root;
+        for folder in [
+            "Application Support/Google/AndroidStudio2026.2.2",
+            "Application Support/Google/AndroidStudio2026.2.10",
+            "Application Support/Google/Chrome",
+            "Application Support/JetBrains/RustRover2026.1",
+            "Application Support/JetBrains/RustRover2026.2",
+            "Logs/Google/AndroidStudio2026.2.2",
+        ] {
+            fs::create_dir_all(home.join("Library").join(folder)).unwrap();
+        }
+        let app = home.join("Applications/RustRover.app/Contents/Resources");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(
+            app.join("product-info.json"),
+            b"{\n  \"dataDirectoryName\": \"RustRover2026.1\",\n}",
+        )
+        .unwrap();
+        let installed = installed_ides(&[home.join("Applications")]);
+        assert_eq!(installed, vec!["RustRover2026.1".to_owned()]);
+        let items = old_ide_folders(&env(home, vec![process("zsh", None)]), &installed);
+        assert_eq!(items.len(), 1, "{items:#?}");
+        assert_eq!(items[0].label, "AndroidStudio2026.2.2");
+        assert_eq!(items[0].paths.len(), 2);
     }
 
     #[test]

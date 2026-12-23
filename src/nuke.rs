@@ -7,6 +7,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
+use crate::checkout;
 use crate::fsutil;
 use crate::model::{Action, Item};
 
@@ -85,6 +86,11 @@ fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progres
             }
         }
         Action::RemoveWorktree { path, repos } => {
+            // Other deletes can run for minutes between the scan and here.
+            if let Some(reason) = checkout::review_folder(path).blocker {
+                failures.push(format!("it stays, {reason}"));
+                return failures;
+            }
             remove(path, progress, report, &mut failures);
             for repo in repos {
                 let repo = repo.to_string_lossy();
@@ -92,6 +98,17 @@ fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progres
                     log::warn!("cransweep: git worktree prune failed in {repo}");
                 }
             }
+        }
+        Action::RemoveClone { path, kept } => {
+            if !kept.join(".git").is_dir() {
+                failures.push(format!("{} is gone", fsutil::tilde(kept)));
+                return failures;
+            }
+            if let Some(reason) = checkout::review_clone(path, Some(kept)).blocker {
+                failures.push(format!("it stays, {reason}"));
+                return failures;
+            }
+            remove(path, progress, report, &mut failures);
         }
         Action::Run(command) => {
             let Some((program, args)) = command.split_first() else {
@@ -275,7 +292,8 @@ fn unlock(path: &Path) {
 /// Refuses a path that is not deep inside the home folder or the per-user
 /// temporary folders, so a wrong rule can't delete a whole folder tree:
 /// three levels below home, two inside a hidden folder of home, four below
-/// /private/var/folders.
+/// /private/var/folders, and the session folders of Claude Code below
+/// /private/tmp.
 pub fn guard(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err(format!("{} is not an absolute path", path.display()));
@@ -302,6 +320,7 @@ pub fn guard(path: &Path) -> Result<(), String> {
             let temp_alias = Path::new("/var/folders");
             matches!(depth(temp), Ok(below) if below >= 4)
                 || matches!(depth(temp_alias), Ok(below) if below >= 4)
+                || matches!(depth(&fsutil::claude_scratch()), Ok(below) if below >= 2)
         }
     };
     if allowed {
@@ -338,6 +357,11 @@ mod tests {
             .is_ok()
         );
         assert!(guard(Path::new("/private/var/folders/lk/abc")).is_err());
+        let scratch = fsutil::claude_scratch();
+        assert!(guard(&scratch.join("s/123")).is_ok());
+        assert!(guard(&scratch.join("s")).is_err());
+        assert!(guard(&scratch).is_err());
+        assert!(guard(Path::new("/private/tmp/other/s/123")).is_err());
     }
 
     // A fresh folder under the per-user temporary folder, which the guard
@@ -405,6 +429,55 @@ mod tests {
         assert!(!tree.exists());
         assert_eq!(git(&["worktree", "list"]).lines().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_worktree_with_new_work_stays() {
+        let fixture = checkout::tests::Fixture::new("nuke-worktree");
+        let tree = fixture.worktree("late");
+        fs::write(tree.join("late.rs"), b"written after the scan").unwrap();
+        let outcome = nuke(
+            &[item(Action::RemoveWorktree {
+                path: tree.clone(),
+                repos: vec![fixture.repo.clone()],
+            })],
+            &mut |_| {},
+        );
+        assert_eq!(outcome.deleted, 0);
+        assert_eq!(outcome.freed, 0);
+        assert!(outcome.errors[0].contains("1 file is not committed"));
+        assert!(tree.join("late.rs").exists());
+    }
+
+    #[test]
+    fn a_clone_goes_only_while_the_other_one_exists() {
+        let fixture = checkout::tests::Fixture::new("nuke-clone");
+        let copy = fixture.root.join("code/copy");
+        let origin = fixture.root.join("origin.git");
+        checkout::tests::run(
+            &fixture.root,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                copy.to_str().unwrap(),
+            ],
+        );
+        let delete = |kept: &Path| {
+            nuke(
+                &[item(Action::RemoveClone {
+                    path: copy.clone(),
+                    kept: kept.to_path_buf(),
+                })],
+                &mut |_| {},
+            )
+        };
+        assert_eq!(delete(&fixture.root.join("code/none")).deleted, 0);
+        assert!(copy.exists());
+        let outcome = delete(&fixture.repo);
+        assert_eq!(outcome.deleted, 1, "{:?}", outcome.errors);
+        assert!(!copy.exists());
+        assert!(fixture.repo.join("Cargo.toml").exists());
     }
 
     #[test]
