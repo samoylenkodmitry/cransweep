@@ -403,7 +403,8 @@ mod tests {
         let tree = dir.join("tree");
         let git = |args: &[&str]| {
             let status = Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "core.fsmonitor=false", "-C"])
                 .arg(&repo)
                 .args(args)
                 .output()

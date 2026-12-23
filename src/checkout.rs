@@ -507,6 +507,7 @@ pub mod tests {
     pub fn run(dir: &Path, args: &[&str]) {
         let result = std::process::Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "core.fsmonitor=false"])
             .args([
                 "-c",
                 "commit.gpgsign=false",
