@@ -1,13 +1,14 @@
 //! The rules. Each rule knows one kind of trash: where it lives, when it is
 //! in use and how it is deleted.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use crate::checkout::{self, Kind, Progress};
-use crate::fsutil::{self, Process, name, output, subdirs, tilde};
+use crate::fsutil::{self, Process, Size, name, output, subdirs, tilde};
 use crate::icons;
 use crate::model::{Action, Category, Item};
 use crate::nuke;
@@ -34,6 +35,21 @@ impl Env {
     // The projects under home. The first rule that asks walks the folders.
     fn tree(&self) -> &Tree {
         self.tree.get_or_init(|| Tree::walk(&self.home))
+    }
+
+    /// The size of `path`. A build folder that several rules cover, such as
+    /// one in a worktree, is measured once for each scan.
+    pub fn measure(&self, path: &Path) -> Size {
+        let sizes = match self.tree.get() {
+            Some(tree) => &tree.sizes,
+            None => return fsutil::measure(path),
+        };
+        let known = |folder: &Path| {
+            sizes
+                .get(folder)
+                .map(|size| *size.get_or_init(|| fsutil::measure(folder)))
+        };
+        known(path).unwrap_or_else(|| fsutil::measure_with(path, &known))
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -378,6 +394,8 @@ struct Tree {
     /// Build folders with their project folder and their build system.
     builds: Vec<(PathBuf, PathBuf, &'static str)>,
     checkouts: Vec<Checkout>,
+    /// The size of each build folder, measured by the first rule that asks.
+    sizes: HashMap<PathBuf, OnceLock<Size>>,
 }
 
 impl Tree {
@@ -424,7 +442,15 @@ impl Tree {
             }
         }
         checkouts.sort_by(|a, b| a.path.cmp(&b.path));
-        Self { builds, checkouts }
+        let sizes = builds
+            .iter()
+            .map(|(folder, _, _)| (folder.clone(), OnceLock::new()))
+            .collect();
+        Self {
+            builds,
+            checkouts,
+            sizes,
+        }
     }
 
     // Whether a checkout other than `dir` is inside `dir`.
@@ -601,7 +627,7 @@ fn clones(env: &Env) -> Vec<Item> {
         .filter(|checkout| checkout.kind == Kind::Clone && !checkout.nested)
         .map(|checkout| checkout.path.as_path())
         .collect();
-    let mut groups: std::collections::BTreeMap<String, Vec<&Path>> = Default::default();
+    let mut groups: BTreeMap<String, Vec<&Path>> = BTreeMap::new();
     for (path, origin) in own
         .iter()
         .zip(fsutil::parallel(&own, |path| checkout::origin(path)))

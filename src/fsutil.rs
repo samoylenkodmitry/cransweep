@@ -39,7 +39,16 @@ const NOT_A_CHANGE: [&str; 1] = [".rustc_info.json"];
 /// among them. Hard links count once. The walk stays on the volume of
 /// `path` and does not follow symbolic links. APFS clones count in full,
 /// as the file system does not say which blocks two clones share.
-pub fn measure(path: &Path) -> (u64, Option<SystemTime>) {
+pub fn measure(path: &Path) -> Size {
+    measure_with(path, &|_| None)
+}
+
+/// The bytes on disk and the newest change.
+pub type Size = (u64, Option<SystemTime>);
+
+/// `measure` that asks `known` for the size of each folder below `path`
+/// before it walks into the folder.
+pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size {
     let Ok(root) = fs::symlink_metadata(path) else {
         return (0, None);
     };
@@ -63,6 +72,13 @@ pub fn measure(path: &Path) -> (u64, Option<SystemTime>) {
                 continue;
             }
             if !meta.is_dir() && meta.nlink() > 1 && !seen.insert(meta.ino()) {
+                continue;
+            }
+            if meta.is_dir()
+                && let Some((bytes, changed)) = known(&entry.path())
+            {
+                total += bytes;
+                newest = newest.max(changed);
                 continue;
             }
             total += meta.blocks() * 512;
@@ -328,8 +344,11 @@ mod tests {
         for path in [dir.join("debug/app"), dir.join("debug"), dir.clone()] {
             fs::File::open(&path).unwrap().set_modified(old).unwrap();
         }
-        let (_, newest) = measure(&dir);
+        let (bytes, newest) = measure(&dir);
         assert_eq!(newest, Some(old));
+        let debug = dir.join("debug");
+        let known = |path: &Path| (path == debug).then(|| measure(path));
+        assert_eq!(measure_with(&dir, &known), (bytes, newest));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

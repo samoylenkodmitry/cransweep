@@ -81,7 +81,9 @@ pub fn kind(dir: &Path) -> Option<Kind> {
     let dot_git = dir.join(".git");
     let meta = fs::symlink_metadata(&dot_git).ok()?;
     if meta.is_dir() {
-        return Some(Kind::Clone);
+        // Git takes a folder without HEAD for no repository. macOS leaves
+        // such ones in /private/tmp, where it deletes old files.
+        return dot_git.join("HEAD").exists().then_some(Kind::Clone);
     }
     let text = fs::read_to_string(&dot_git).ok()?;
     let gitdir = dir.join(text.trim().strip_prefix("gitdir:")?.trim());
@@ -674,6 +676,9 @@ pub mod tests {
         let empty = task.join("repo");
         fs::create_dir_all(&empty).unwrap();
         run(&empty, &["init", "-q", "-b", "main"]);
+        assert_eq!(review_folder(&task), Review::default());
+        fs::create_dir_all(task.join("rest/.git/objects")).unwrap();
+        assert_eq!(kind(&task.join("rest")), None);
         assert_eq!(review_folder(&task), Review::default());
         commit(&empty, "first");
         assert_eq!(

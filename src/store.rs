@@ -502,7 +502,7 @@ impl Default for Store {
 /// Finds and measures the items of `rule`, the largest first.
 pub fn scan_rule(rule: &Rule, env: &Env) -> Vec<Item> {
     let mut items = (rule.find)(env);
-    measure_all(&mut items);
+    measure_all(&mut items, env);
     for item in &mut items {
         // A change after the start of the scan is newer than `env.now`.
         if let (Some(fresh), Some(newest)) = (rule.fresh_for, item.newest)
@@ -518,31 +518,21 @@ pub fn scan_rule(rule: &Rule, env: &Env) -> Vec<Item> {
 }
 
 // Measures every item that names paths, on a few threads.
-fn measure_all(items: &mut [Item]) {
-    let workers = std::thread::available_parallelism()
-        .map_or(4, |count| count.get())
-        .clamp(1, 6);
-    let chunk = items.len().div_ceil(workers).max(1);
-    std::thread::scope(|scope| {
-        for part in items.chunks_mut(chunk) {
-            scope.spawn(move || {
-                for item in part {
-                    if item.paths.is_empty() {
-                        continue;
-                    }
-                    let mut bytes = 0;
-                    let mut newest: Option<SystemTime> = None;
-                    for path in &item.paths {
-                        let (size, changed) = fsutil::measure(path);
-                        bytes += size;
-                        newest = newest.max(changed);
-                    }
-                    item.bytes = bytes;
-                    item.newest = newest;
-                }
-            });
-        }
+fn measure_all(items: &mut [Item], env: &Env) {
+    let sizes = fsutil::parallel(items, |item| {
+        item.paths
+            .iter()
+            .map(|path| env.measure(path))
+            .fold((0, None), |(bytes, newest), (size, changed)| {
+                (bytes + size, newest.max(changed))
+            })
     });
+    for (item, (bytes, newest)) in items.iter_mut().zip(sizes) {
+        if !item.paths.is_empty() {
+            item.bytes = bytes;
+            item.newest = newest;
+        }
+    }
 }
 
 #[cfg(test)]
