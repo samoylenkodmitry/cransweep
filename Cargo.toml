@@ -1,6 +1,6 @@
 [package]
 name = "cransweep"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0 OR MIT"
@@ -8,12 +8,12 @@ description = "Finds the disk trash that comes back on a Mac and deletes it on r
 publish = false
 
 [dependencies]
-coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9809ae9e4aa70e2f42ad198f004eb16495212805" }
-cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9809ae9e4aa70e2f42ad198f004eb16495212805" }
-cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9809ae9e4aa70e2f42ad198f004eb16495212805" }
-cranpose-coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9809ae9e4aa70e2f42ad198f004eb16495212805" }
-cranpose-liquid = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9809ae9e4aa70e2f42ad198f004eb16495212805" }
-cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9809ae9e4aa70e2f42ad198f004eb16495212805" }
+coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "5d999ce9459dd497e9b2a540ce2b2e0618ec748e" }
+cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "5d999ce9459dd497e9b2a540ce2b2e0618ec748e" }
+cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "5d999ce9459dd497e9b2a540ce2b2e0618ec748e" }
+cranpose-coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "5d999ce9459dd497e9b2a540ce2b2e0618ec748e" }
+cranpose-liquid = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "5d999ce9459dd497e9b2a540ce2b2e0618ec748e" }
+cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "5d999ce9459dd497e9b2a540ce2b2e0618ec748e" }
 env_logger = "0.11"
 libc = "0.2"
 log = "0.4"
@@ -51,9 +51,9 @@ required-features = ["desktop", "renderer-wgpu", "robot"]
 # Cranpose builds its forks of upstream crates from its own repository; a
 # commit of Cranpose that is not on crates.io needs them from the same commit.
 [patch.crates-io]
-cranpose-services = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9809ae9e4aa70e2f42ad198f004eb16495212805" }
-cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9809ae9e4aa70e2f42ad198f004eb16495212805" }
-cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9809ae9e4aa70e2f42ad198f004eb16495212805" }
+cranpose-services = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "5d999ce9459dd497e9b2a540ce2b2e0618ec748e" }
+cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "5d999ce9459dd497e9b2a540ce2b2e0618ec748e" }
+cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "5d999ce9459dd497e9b2a540ce2b2e0618ec748e" }
 
 [profile.release]
 codegen-units = 1
