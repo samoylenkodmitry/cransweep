@@ -1,7 +1,8 @@
-//! Presses Delete on two cards in a row and checks that both deletes run.
-//! The window runs in a scratch home folder with made-up build folders and
-//! Codex worktrees, and with only the two rules that look there, so the
-//! robot can't reach the data of the person.
+//! Presses Delete on three cards in a row and checks that the deletes run.
+//! The window runs in a scratch home folder with made-up build folders, Codex
+//! worktrees and git worktrees, and with only the rules that look there, so
+//! the robot can't reach the data of the person. A worktree with a file that
+//! is not committed and one that is not merged must be there at the end.
 //!
 //! cargo test --test delete_robot --features robot
 //! The pictures go to $CRANSWEEP_CAPTURES, or target/captures.
@@ -24,6 +25,25 @@ struct Fixture {
     home: PathBuf,
     builds: Vec<PathBuf>,
     worktrees: Vec<PathBuf>,
+    kept: Vec<PathBuf>,
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let result = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["-c", "core.fsmonitor=false"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "git {args:?}: {result:?}");
 }
 
 fn captures() -> PathBuf {
@@ -60,12 +80,7 @@ fn backdate(root: &Path, when: SystemTime) {
             if entry.file_type().unwrap().is_dir() {
                 stack.push(path);
             } else {
-                fs::File::options()
-                    .write(true)
-                    .open(&path)
-                    .unwrap()
-                    .set_modified(when)
-                    .unwrap();
+                fs::File::open(&path).unwrap().set_modified(when).unwrap();
             }
         }
         dirs.push(dir);
@@ -84,6 +99,9 @@ fn make_fixture() -> Fixture {
     for project in [&big, &small] {
         fs::create_dir_all(project.join("target/debug")).unwrap();
         fs::write(project.join("Cargo.toml"), b"[package]\nname = \"x\"\n").unwrap();
+        // A build folder of a project outside git has no tick.
+        fs::write(project.join(".gitignore"), b"target\n").unwrap();
+        git(project, &["init", "-q"]);
     }
     for file in 0..SMALL_FILES {
         let dir = big.join(format!("target/debug/deps/{}", file / 200));
@@ -96,8 +114,24 @@ fn make_fixture() -> Fixture {
     let worktree = home.join(".codex/worktrees/old-task");
     fs::create_dir_all(worktree.join("src")).unwrap();
     fs::write(worktree.join("src/main.rs"), b"fn main() {}").unwrap();
-    let hour_ago = SystemTime::now() - Duration::from_secs(9 * 3_600);
-    backdate(&home, hour_ago);
+    let code = projects.join("code");
+    let repo = code.join("app");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("a.txt"), b"a").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    git(&repo, &["commit", "-q", "-m", "a"]);
+    let trees = ["merged", "dirty", "ahead"].map(|branch| {
+        let tree = code.join(branch);
+        let path = tree.to_str().unwrap().to_owned();
+        git(&repo, &["worktree", "add", "-q", "-b", branch, &path]);
+        tree
+    });
+    let [merged, dirty, ahead] = trees;
+    fs::write(dirty.join("new.rs"), b"not committed").unwrap();
+    git(&ahead, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    let hours_ago = SystemTime::now() - Duration::from_secs(9 * 3_600);
+    backdate(&home, hours_ago);
     // Obstacles that stopped the old delete: a read-only folder and a
     // locked file. They are set last, so the backdating can still open them.
     let read_only = big.join("target/debug/deps/0");
@@ -112,7 +146,8 @@ fn make_fixture() -> Fixture {
     Fixture {
         home,
         builds: vec![big.join("target"), small.join("target")],
-        worktrees: vec![worktree],
+        worktrees: vec![worktree, merged],
+        kept: vec![repo, dirty.join("new.rs"), ahead],
     }
 }
 
@@ -177,6 +212,7 @@ fn check(robot: &Robot, fixture: &Fixture) -> Result<(), String> {
     save(robot, "1-scanned")?;
     nuke_card(robot, "Build folders")?;
     nuke_card(robot, "Codex worktrees")?;
+    nuke_card(robot, "Old git worktrees")?;
     save(robot, "2-running")?;
     let waiting = robot.find_text_bounds_exact("Waiting")?.is_some();
     let progress = robot
@@ -190,7 +226,7 @@ fn check(robot: &Robot, fixture: &Fixture) -> Result<(), String> {
     );
     let builds = fixture.builds.clone();
     let worktrees = fixture.worktrees.clone();
-    let took = wait_for(robot, "both deletes", || {
+    let took = wait_for(robot, "the deletes", || {
         let gone = builds.iter().chain(&worktrees).all(|path| !path.exists());
         Ok(gone
             && robot.find_text_bounds_exact("Waiting")?.is_none()
@@ -209,12 +245,21 @@ fn check(robot: &Robot, fixture: &Fixture) -> Result<(), String> {
     if !left.is_empty() {
         return Err(format!("these were not deleted: {left:?}"));
     }
-    println!("both deletes ended after {:.1} s", took?);
+    println!("the deletes ended after {:.1} s", took?);
+    let lost: Vec<String> = fixture
+        .kept
+        .iter()
+        .filter(|path| !path.exists())
+        .map(|path| path.display().to_string())
+        .collect();
+    if !lost.is_empty() {
+        return Err(format!("these had to stay: {lost:?}"));
+    }
     if robot
-        .find_text_by_prefix("Codex worktrees: deleted 1 of 1")?
+        .find_text_by_prefix("Old git worktrees: deleted 1 of 1")?
         .is_none()
     {
-        return Err("the status does not show the result of the second delete".into());
+        return Err("the status does not show the result of the last delete".into());
     }
     if robot
         .find_text_by_prefix("The last delete removed")?
@@ -237,13 +282,14 @@ fn main() -> anyhow::Result<()> {
     unsafe {
         std::env::set_var("HOME", &fixture.home);
         std::env::set_var("CRANSWEEP_HISTORY", &history);
-        std::env::set_var("CRANSWEEP_RULES", "builds,codex-worktrees");
+        std::env::set_var("CRANSWEEP_RULES", "builds,codex-worktrees,worktrees");
     }
     let (sender, receiver) = mpsc::sync_channel(1);
     let shared = Fixture {
         home: fixture.home.clone(),
         builds: fixture.builds.clone(),
         worktrees: fixture.worktrees.clone(),
+        kept: fixture.kept.clone(),
     };
     AppLauncher::new()
         .with_title("Cransweep delete test")

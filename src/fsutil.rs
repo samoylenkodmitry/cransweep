@@ -14,6 +14,13 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// The folder where Claude Code keeps the scratch files of its sessions.
+pub fn claude_scratch() -> PathBuf {
+    // SAFETY: `getuid` has no arguments and can't fail.
+    let user = unsafe { libc::getuid() };
+    PathBuf::from(format!("/private/tmp/claude-{user}"))
+}
+
 /// `path` with the home folder written as `~`.
 pub fn tilde(path: &Path) -> String {
     let home = home();
@@ -28,49 +35,110 @@ pub fn tilde(path: &Path) -> String {
 // `cargo metadata`. A change of them does not put a folder in use.
 const NOT_A_CHANGE: [&str; 1] = [".rustc_info.json"];
 
-/// The bytes the files under `path` take on disk and the newest change
-/// among them. Hard links count once. The walk stays on the volume of
-/// `path` and does not follow symbolic links. APFS clones count in full,
-/// as the file system does not say which blocks two clones share.
-pub fn measure(path: &Path) -> (u64, Option<SystemTime>) {
+/// What one walk of a folder finds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Size {
+    /// The bytes the files take on disk.
+    pub bytes: u64,
+    /// The newest change among them.
+    pub newest: Option<SystemTime>,
+    /// The folders with a `.git` entry and the bare repositories, the
+    /// folder itself included.
+    pub repositories: Vec<PathBuf>,
+    /// A folder where another disk is mounted. Its files do not count.
+    pub mount: Option<PathBuf>,
+}
+
+impl Size {
+    pub fn add(&mut self, other: Size) {
+        self.bytes += other.bytes;
+        self.newest = self.newest.max(other.newest);
+        self.repositories.extend(other.repositories);
+        self.mount = self.mount.take().or(other.mount);
+    }
+}
+
+/// Measures the files under `path`. Hard links count once. The walk stays on
+/// the volume of `path` and does not follow symbolic links. APFS clones count
+/// in full, as the file system does not say which blocks two clones share.
+pub fn measure(path: &Path) -> Size {
+    measure_with(path, &|_| None)
+}
+
+/// `measure` that asks `known` for the size of each folder below `path`
+/// before it walks into the folder.
+pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size {
     let Ok(root) = fs::symlink_metadata(path) else {
-        return (0, None);
+        return Size::default();
     };
     let device = root.dev();
     let mut seen = HashSet::new();
-    let mut total = root.blocks() * 512;
-    let mut newest = root.modified().ok();
+    let mut size = Size {
+        bytes: root.blocks() * 512,
+        newest: root.modified().ok(),
+        ..Size::default()
+    };
     if !root.is_dir() {
-        return (total, newest);
+        return size;
     }
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    if is_mount(path, &root) {
+        size.mount = Some(path.to_path_buf());
+    }
+    let mut stack = vec![(path.to_path_buf(), false)];
+    while let Some((dir, in_git)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
+        // A bare repository has these three entries.
+        let mut bare = 0;
+        let mut has_git = false;
         for entry in entries.flatten() {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
+            let entry_name = entry.file_name();
             if meta.dev() != device {
+                size.mount.get_or_insert_with(|| entry.path());
                 continue;
+            }
+            has_git |= entry_name == ".git";
+            if entry_name == "HEAD" || entry_name == "objects" || entry_name == "refs" {
+                bare += 1;
             }
             if !meta.is_dir() && meta.nlink() > 1 && !seen.insert(meta.ino()) {
                 continue;
             }
-            total += meta.blocks() * 512;
-            if let Ok(modified) = meta.modified()
-                && newest.is_none_or(|known| modified > known)
-                && !NOT_A_CHANGE.iter().any(|name| entry.file_name() == *name)
+            if meta.is_dir()
+                && !in_git
+                && let Some(part) = known(&entry.path())
             {
-                newest = Some(modified);
+                size.add(part);
+                continue;
+            }
+            size.bytes += meta.blocks() * 512;
+            if let Ok(modified) = meta.modified()
+                && size.newest.is_none_or(|known| modified > known)
+                && !NOT_A_CHANGE.iter().any(|name| entry_name == *name)
+            {
+                size.newest = Some(modified);
             }
             if meta.is_dir() {
-                stack.push(entry.path());
+                stack.push((entry.path(), in_git || entry_name == ".git"));
             }
         }
+        if !in_git && (has_git || bare == 3) {
+            size.repositories.push(dir);
+        }
     }
-    (total, newest)
+    size.repositories.sort();
+    size
+}
+
+/// Whether another disk is mounted at the folder `path` with `meta`.
+pub fn is_mount(path: &Path, meta: &fs::Metadata) -> bool {
+    path.parent()
+        .and_then(|parent| fs::metadata(parent).ok())
+        .is_some_and(|parent| parent.dev() != meta.dev())
 }
 
 /// The subfolders of `dir`, sorted by name.
@@ -84,6 +152,39 @@ pub fn subdirs(dir: &Path) -> Vec<PathBuf> {
         .collect();
     found.sort();
     found
+}
+
+/// Runs `work` on each of `items` on a few threads and keeps their order.
+pub fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |count| count.get())
+        .clamp(1, 6);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..workers.min(items.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(index) else {
+                            return done;
+                        };
+                        done.push((index, work(item)));
+                    }
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|thread| match thread.join() {
+                Ok(done) => done,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    });
+    done.sort_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
 }
 
 /// The last part of `path` as text.
@@ -108,24 +209,67 @@ pub fn output(program: &str, args: &[&str]) -> Option<String> {
 pub struct Process {
     pub started: SystemTime,
     pub command: String,
+    /// The folder the process works in, when macOS tells it.
+    pub folder: Option<PathBuf>,
+}
+
+impl Process {
+    /// The name of the program that runs.
+    pub fn program(&self) -> &str {
+        let program = self.command.split(' ').next().unwrap_or_default();
+        program.rsplit('/').next().unwrap_or(program)
+    }
 }
 
 /// The processes of this computer, read from `ps`.
 pub fn processes(now: SystemTime) -> Vec<Process> {
-    let Some(text) = output("ps", &["-axww", "-o", "etime=,command="]) else {
+    let Some(text) = output("ps", &["-axww", "-o", "pid=,etime=,command="]) else {
         return Vec::new();
     };
     text.lines()
         .filter_map(|line| {
-            let line = line.trim_start();
-            let (elapsed, command) = line.split_once(' ')?;
+            let (pid, line) = line.trim_start().split_once(' ')?;
+            let (elapsed, command) = line.trim_start().split_once(' ')?;
             let seconds = elapsed_seconds(elapsed)?;
             Some(Process {
                 started: now - Duration::from_secs(seconds),
                 command: command.trim().to_owned(),
+                folder: pid.parse().ok().and_then(working_folder),
             })
         })
         .collect()
+}
+
+// The working folder of a process. macOS tells it for processes of this
+// user only.
+fn working_folder(pid: libc::pid_t) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: `info` has room for the `size` bytes that the call may fill.
+    let filled = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if filled != size {
+        return None;
+    }
+    // SAFETY: the call filled the whole structure, which holds only numbers.
+    let info = unsafe { info.assume_init() };
+    let bytes: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .iter()
+        .flatten()
+        .map(|byte| *byte as u8)
+        .take_while(|byte| *byte != 0)
+        .collect();
+    (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
 }
 
 // `ps` writes elapsed time as [[dd-]hh:]mm:ss.
@@ -170,6 +314,11 @@ pub fn disk() -> Disk {
     }
 }
 
+/// Whether `time` is less than `limit` before `now`. A time after `now` is.
+pub fn younger(now: SystemTime, time: SystemTime, limit: Duration) -> bool {
+    now.duration_since(time).map_or(true, |age| age < limit)
+}
+
 /// Seconds since 1970.
 pub fn unix(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
@@ -210,6 +359,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn processes_tell_their_working_folder() {
+        let here = std::env::current_dir().unwrap();
+        let folder = working_folder(std::process::id() as libc::pid_t);
+        assert_eq!(folder, Some(here));
+        assert!(
+            processes(SystemTime::now())
+                .iter()
+                .any(|process| process.folder.is_some())
+        );
+    }
+
+    #[test]
+    fn parallel_keeps_the_order() {
+        let items: Vec<usize> = (0..100).collect();
+        let doubled = parallel(&items, |item| item * 2);
+        assert_eq!(doubled, (0..200).step_by(2).collect::<Vec<_>>());
+        assert!(parallel(&[] as &[usize], |item| *item).is_empty());
+    }
+
+    #[test]
     fn cargo_info_file_is_not_a_change() {
         let dir = std::env::temp_dir().join(format!("cransweep-measure-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -220,8 +389,22 @@ mod tests {
         for path in [dir.join("debug/app"), dir.join("debug"), dir.clone()] {
             fs::File::open(&path).unwrap().set_modified(old).unwrap();
         }
-        let (_, newest) = measure(&dir);
-        assert_eq!(newest, Some(old));
+        fs::create_dir_all(dir.join("debug/tree")).unwrap();
+        fs::write(dir.join("debug/tree/.git"), b"gitdir: x").unwrap();
+        for path in [
+            dir.join("debug/tree"),
+            dir.join("debug/tree/.git"),
+            dir.join("debug"),
+        ] {
+            fs::File::open(&path).unwrap().set_modified(old).unwrap();
+        }
+        let size = measure(&dir);
+        assert_eq!(size.newest, Some(old));
+        assert_eq!(size.repositories, vec![dir.join("debug/tree")]);
+        assert_eq!(size.mount, None);
+        let debug = dir.join("debug");
+        let known = |path: &Path| (path == debug).then(|| measure(path));
+        assert_eq!(measure_with(&dir, &known), size);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

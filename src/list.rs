@@ -18,10 +18,20 @@ pub fn print() {
                 .unwrap_or_default();
             let busy = item
                 .busy
-                .map(|busy| format!("  [in use: {busy}]"))
+                .map(|busy| format!("  [stays: {busy}]"))
+                .unwrap_or_else(|| {
+                    if item.optional {
+                        "  [no tick]".to_owned()
+                    } else {
+                        String::new()
+                    }
+                });
+            let note = item
+                .note
+                .map(|note| format!("\n             {note}"))
                 .unwrap_or_default();
             println!(
-                "  {:>9}  {:<40}  {:<12}{busy}\n             {}",
+                "  {:>9}  {:<40}  {:<12}{busy}\n             {}{note}",
                 bytes(item.bytes),
                 item.label,
                 age,

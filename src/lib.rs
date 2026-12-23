@@ -1,9 +1,10 @@
 //! Cransweep: finds the disk trash that comes back on this Mac and deletes
-//! it when asked. Build folders, caches, agent worktrees, CI caches, old
-//! toolchains and browser copies each have a rule; the window shows what
+//! it when asked. Build folders, caches, old checkouts, agent worktrees, CI
+//! caches, old toolchains and browser copies each have a rule; the window shows what
 //! each rule found, how its size changed over the scans and what came back
 //! after the last delete.
 
+pub mod checkout;
 pub mod fsutil;
 pub mod history;
 pub mod icons;

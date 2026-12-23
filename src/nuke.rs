@@ -4,9 +4,10 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::checkout::{self, Kind};
 use crate::fsutil;
 use crate::model::{Action, Item};
 
@@ -84,14 +85,43 @@ fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progres
                 remove(path, progress, report, &mut failures);
             }
         }
-        Action::RemoveWorktree { path, repos } => {
+        Action::RemoveWorktree { path } => {
+            // Other deletes can run for minutes between the scan and here.
+            let repositories = fsutil::measure(path).repositories;
+            if let Some(reason) = checkout::review(path, &repositories, None).blocker {
+                failures.push(format!("it stays, {reason}"));
+                return failures;
+            }
+            let trees: Vec<(PathBuf, PathBuf)> = repositories
+                .into_iter()
+                .filter_map(|tree| match checkout::kind(&tree)? {
+                    Kind::Worktree { repo, .. } => Some((tree, repo)),
+                    Kind::Clone | Kind::Bare => None,
+                })
+                .collect();
             remove(path, progress, report, &mut failures);
-            for repo in repos {
-                let repo = repo.to_string_lossy();
-                if fsutil::output("git", &["-C", &repo, "worktree", "prune"]).is_none() {
-                    log::warn!("cransweep: git worktree prune failed in {repo}");
+            // Only the records of the worktrees that went. `git worktree
+            // prune` would also drop those on a disk that is not mounted.
+            for (tree, repo) in trees {
+                if tree.exists() || !repo.exists() {
+                    continue;
+                }
+                let folder = tree.to_string_lossy();
+                if checkout::git(&repo, &["worktree", "remove", &folder]).is_none() {
+                    log::warn!("cransweep: git keeps the record of {folder}");
                 }
             }
+        }
+        Action::RemoveClone { path, kept } => {
+            if !kept.join(".git").is_dir() {
+                failures.push(format!("{} is gone", fsutil::tilde(kept)));
+                return failures;
+            }
+            if let Some(reason) = checkout::review_now(path, Some(kept)).blocker {
+                failures.push(format!("it stays, {reason}"));
+                return failures;
+            }
+            remove(path, progress, report, &mut failures);
         }
         Action::Run(command) => {
             let Some((program, args)) = command.split_first() else {
@@ -118,7 +148,8 @@ fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progres
 // Deletes `root` with everything under it, after the guard below. An entry
 // that can't be removed goes into `failures` and the rest still goes. A
 // folder without write or read permission inside `root` gets it first; a
-// file locked with the user immutable flag gets unlocked.
+// file locked with the user immutable flag gets unlocked. The files of a
+// disk that is mounted at `root` or inside it stay.
 fn remove(
     root: &Path,
     progress: &mut Progress,
@@ -151,6 +182,11 @@ fn remove(
     }
     // Folders are removed after their contents: a folder goes back on the
     // stack, marked, before its subfolders.
+    if fsutil::is_mount(root, &meta) {
+        failures.push(mounted(root));
+        return;
+    }
+    let device = meta.dev();
     let mut stack = vec![(root.to_path_buf(), meta, false)];
     while let Some((dir, dir_meta, emptied)) = stack.pop() {
         if emptied {
@@ -205,6 +241,10 @@ fn remove(
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
+            if meta.dev() != device {
+                failures.push(mounted(&path));
+                continue;
+            }
             if meta.is_dir() {
                 stack.push((path, meta, false));
                 continue;
@@ -215,6 +255,10 @@ fn remove(
             }
         }
     }
+}
+
+fn mounted(path: &Path) -> String {
+    format!("another disk is mounted at {}", fsutil::tilde(path))
 }
 
 const CARGO_MARKER: &str = ".cargo-ok";
@@ -275,7 +319,8 @@ fn unlock(path: &Path) {
 /// Refuses a path that is not deep inside the home folder or the per-user
 /// temporary folders, so a wrong rule can't delete a whole folder tree:
 /// three levels below home, two inside a hidden folder of home, four below
-/// /private/var/folders.
+/// /private/var/folders, and the session folders of Claude Code below
+/// /private/tmp.
 pub fn guard(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err(format!("{} is not an absolute path", path.display()));
@@ -302,6 +347,7 @@ pub fn guard(path: &Path) -> Result<(), String> {
             let temp_alias = Path::new("/var/folders");
             matches!(depth(temp), Ok(below) if below >= 4)
                 || matches!(depth(temp_alias), Ok(below) if below >= 4)
+                || matches!(depth(&fsutil::claude_scratch()), Ok(below) if below >= 2)
         }
     };
     if allowed {
@@ -338,6 +384,11 @@ mod tests {
             .is_ok()
         );
         assert!(guard(Path::new("/private/var/folders/lk/abc")).is_err());
+        let scratch = fsutil::claude_scratch();
+        assert!(guard(&scratch.join("s/123")).is_ok());
+        assert!(guard(&scratch.join("s")).is_err());
+        assert!(guard(&scratch).is_err());
+        assert!(guard(Path::new("/private/tmp/other/s/123")).is_err());
     }
 
     // A fresh folder under the per-user temporary folder, which the guard
@@ -373,13 +424,14 @@ mod tests {
     }
 
     #[test]
-    fn remove_worktree_prunes_the_repository() {
+    fn remove_worktree_removes_its_record_only() {
         let dir = scratch("worktree");
         let repo = dir.join("repo");
         let tree = dir.join("tree");
         let git = |args: &[&str]| {
             let status = Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "core.fsmonitor=false", "-C"])
                 .arg(&repo)
                 .args(args)
                 .output()
@@ -393,17 +445,99 @@ mod tests {
         git(&["add", "a.txt"]);
         git(&["commit", "-q", "-m", "a"]);
         git(&["worktree", "add", "-q", tree.to_str().unwrap()]);
-        assert_eq!(git(&["worktree", "list"]).lines().count(), 2);
+        // A worktree on a disk that is not mounted has no folder now.
+        let away = dir.join("away");
+        git(&["worktree", "add", "-q", away.to_str().unwrap()]);
+        fs::rename(&away, dir.join("unmounted")).unwrap();
+        assert_eq!(git(&["worktree", "list"]).lines().count(), 3);
         let outcome = nuke(
-            &[item(Action::RemoveWorktree {
-                path: tree.clone(),
-                repos: vec![repo.clone()],
-            })],
+            &[item(Action::RemoveWorktree { path: tree.clone() })],
             &mut |_| {},
         );
         assert_eq!(outcome.deleted, 1, "{:?}", outcome.errors);
         assert!(!tree.exists());
-        assert_eq!(git(&["worktree", "list"]).lines().count(), 1);
+        let left = git(&["worktree", "list"]);
+        assert_eq!(left.lines().count(), 2, "{left}");
+        assert!(left.contains("away"), "{left}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_worktree_with_new_work_stays() {
+        let fixture = checkout::tests::Fixture::new("nuke-worktree");
+        let tree = fixture.worktree("late");
+        fs::write(tree.join("late.rs"), b"written after the scan").unwrap();
+        let outcome = nuke(
+            &[item(Action::RemoveWorktree { path: tree.clone() })],
+            &mut |_| {},
+        );
+        assert_eq!(outcome.deleted, 0);
+        assert_eq!(outcome.freed, 0);
+        assert!(outcome.errors[0].contains("1 file is not committed"));
+        assert!(tree.join("late.rs").exists());
+    }
+
+    #[test]
+    fn a_clone_goes_only_while_the_other_one_exists() {
+        let fixture = checkout::tests::Fixture::new("nuke-clone");
+        let copy = fixture.root.join("code/copy");
+        let origin = fixture.root.join("origin.git");
+        checkout::tests::run(
+            &fixture.root,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                copy.to_str().unwrap(),
+            ],
+        );
+        let delete = |kept: &Path| {
+            nuke(
+                &[item(Action::RemoveClone {
+                    path: copy.clone(),
+                    kept: kept.to_path_buf(),
+                })],
+                &mut |_| {},
+            )
+        };
+        assert_eq!(delete(&fixture.root.join("code/none")).deleted, 0);
+        assert!(copy.exists());
+        let outcome = delete(&fixture.repo);
+        assert_eq!(outcome.deleted, 1, "{:?}", outcome.errors);
+        assert!(!copy.exists());
+        assert!(fixture.repo.join("Cargo.toml").exists());
+    }
+
+    #[test]
+    fn a_mounted_disk_keeps_its_files() {
+        let dir = scratch("mounted");
+        let folder = dir.join("session");
+        let volume = folder.join("volume");
+        let image = dir.join("disk.dmg");
+        fs::create_dir_all(&volume).unwrap();
+        fs::write(folder.join("file"), b"goes").unwrap();
+        let hdiutil = |args: &[&str]| {
+            let result = Command::new("hdiutil").args(args).output().unwrap();
+            assert!(result.status.success(), "hdiutil {args:?}: {result:?}");
+        };
+        let (image, mount) = (image.to_str().unwrap(), volume.to_str().unwrap());
+        hdiutil(&[
+            "create", "-size", "2m", "-fs", "HFS+", "-volname", "t", image,
+        ]);
+        hdiutil(&["attach", "-nobrowse", "-mountpoint", mount, image]);
+        fs::write(volume.join("photo"), b"stays").unwrap();
+        let found = fsutil::measure(&folder).mount;
+        let outcome = nuke(
+            &[item(Action::Remove(vec![folder.clone(), volume.clone()]))],
+            &mut |_| {},
+        );
+        let kept = volume.join("photo").exists();
+        hdiutil(&["detach", "-force", mount]);
+        assert_eq!(found, Some(volume.clone()));
+        assert!(kept, "the delete went into the mounted disk");
+        assert!(!folder.join("file").exists());
+        assert_eq!(outcome.deleted, 0);
+        assert!(outcome.errors[0].contains("another disk is mounted"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -33,6 +33,7 @@ pub fn App() {
 fn tint(category: Category) -> Color {
     match category {
         Category::Builds => Color::from_rgb_u8(255, 159, 10),
+        Category::Checkouts => Color::from_rgb_u8(255, 204, 0),
         Category::Caches => Color::from_rgb_u8(10, 132, 255),
         Category::Agents => Color::from_rgb_u8(191, 90, 242),
         Category::Ci => Color::from_rgb_u8(64, 200, 224),
@@ -530,7 +531,7 @@ fn RuleCard(
         .copied()
         .zip(history.left.last().copied());
     let items = Rc::new(found.items);
-    let unticked = Rc::new(state.unticked.clone());
+    let ticked: Rc<Vec<bool>> = Rc::new(items.iter().map(|item| state.ticked(item)).collect());
     let running = state
         .running
         .clone()
@@ -538,7 +539,7 @@ fn RuleCard(
     let done = state.done.get(rule.id).cloned();
     Card(Modifier::empty().fill_max_width(), move || {
         let items = Rc::clone(&items);
-        let unticked = Rc::clone(&unticked);
+        let ticked = Rc::clone(&ticked);
         let scans = scans.clone();
         let running = running.clone();
         let done = done.clone();
@@ -569,7 +570,7 @@ fn RuleCard(
                     Disclosure(store, rule, open, expanded, items.len());
                 }
                 if expanded {
-                    ItemList(store, Rc::clone(&items), Rc::clone(&unticked), color);
+                    ItemList(store, Rc::clone(&items), Rc::clone(&ticked), color);
                 }
             },
         );
@@ -622,9 +623,13 @@ fn RuleHeader(
                 );
             } else {
                 let all_busy = summary.count > 0 && summary.busy == summary.count;
-                NukeButton(summary.chosen, summary.chosen_bytes, all_busy, move || {
-                    confirm.set(Some(rule.id))
-                });
+                NukeButton(
+                    summary.chosen,
+                    summary.chosen_bytes,
+                    summary.count,
+                    all_busy,
+                    move || confirm.set(Some(rule.id)),
+                );
             }
         },
     );
@@ -753,7 +758,7 @@ fn RuleSize(summary: Summary) {
             );
             let count = summary.count;
             let line = if summary.busy > 0 {
-                format!("{}, {} in use", items_text(count), summary.busy)
+                format!("{}, {} stay", items_text(count), summary.busy)
             } else {
                 items_text(count)
             };
@@ -792,19 +797,13 @@ fn CameBack(last: Sample, left: Sample, now_bytes: u64) {
 }
 
 #[composable]
-fn ItemList(
-    store: Handle<Arc<Store>>,
-    items: Rc<Vec<Item>>,
-    unticked: Rc<BTreeSet<String>>,
-    color: Color,
-) {
+fn ItemList(store: Handle<Arc<Store>>, items: Rc<Vec<Item>>, ticked: Rc<Vec<bool>>, color: Color) {
     Column(
         Modifier::empty().fill_max_width(),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(4.0)),
         move || {
-            for item in items.iter().take(SHOWN_ITEMS) {
-                let ticked = item.busy.is_none() && !unticked.contains(&item.id);
-                ItemRow(store, item.clone(), ticked, color);
+            for (item, ticked) in items.iter().zip(ticked.iter()).take(SHOWN_ITEMS) {
+                ItemRow(store, item.clone(), *ticked, color);
             }
             if items.len() > SHOWN_ITEMS {
                 Text(
@@ -823,7 +822,13 @@ fn ItemList(
 const SHOWN_ITEMS: usize = 200;
 
 #[composable]
-fn NukeButton(chosen: usize, chosen_bytes: u64, all_busy: bool, on_click: impl Fn() + 'static) {
+fn NukeButton(
+    chosen: usize,
+    chosen_bytes: u64,
+    count: usize,
+    all_busy: bool,
+    on_click: impl Fn() + 'static,
+) {
     let enabled = chosen > 0;
     let spec = if enabled {
         GlassButtonSpec::destructive()
@@ -844,7 +849,9 @@ fn NukeButton(chosen: usize, chosen_bytes: u64, all_busy: bool, on_click: impl F
             let label = if enabled {
                 format!("Nuke {}", bytes(chosen_bytes))
             } else if all_busy {
-                "All in use".to_owned()
+                "All stay".to_owned()
+            } else if count > 0 {
+                "Nothing ticked".to_owned()
             } else {
                 "Nothing to nuke".to_owned()
             };
@@ -986,7 +993,9 @@ fn ItemRow(store: Handle<Arc<Store>>, item: Item, ticked: bool, color: Color) {
                     },
                 );
             } else {
-                LiquidCheckbox(Modifier::empty(), ticked, move |_| store.get().toggle(&id));
+                LiquidCheckbox(Modifier::empty(), ticked, move |_| {
+                    store.get().tick(&id, !ticked)
+                });
             }
             let item = item.clone();
             Column(
@@ -1014,7 +1023,7 @@ fn ItemRow(store: Handle<Arc<Store>>, item: Item, ticked: bool, color: Color) {
                     }
                     if let Some(busy) = item.busy.clone() {
                         Text(
-                            format!("In use: {busy}"),
+                            format!("Stays: {busy}"),
                             Modifier::empty(),
                             colored(&liquid_typography().caption1, colors.warning),
                         );

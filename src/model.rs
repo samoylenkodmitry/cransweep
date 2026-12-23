@@ -7,6 +7,7 @@ use std::time::SystemTime;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Category {
     Builds,
+    Checkouts,
     Caches,
     Agents,
     Ci,
@@ -17,8 +18,9 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 8] = [
+    pub const ALL: [Category; 9] = [
         Category::Builds,
+        Category::Checkouts,
         Category::Caches,
         Category::Agents,
         Category::Ci,
@@ -31,6 +33,7 @@ impl Category {
     pub fn title(self) -> &'static str {
         match self {
             Category::Builds => "Builds",
+            Category::Checkouts => "Checkouts",
             Category::Caches => "Caches",
             Category::Agents => "Agents",
             Category::Ci => "CI",
@@ -47,9 +50,13 @@ impl Category {
 pub enum Action {
     /// Deletes each path with everything under it.
     Remove(Vec<PathBuf>),
-    /// Deletes a worktree folder, then prunes the worktree records of the
-    /// repositories it was checked out from.
-    RemoveWorktree { path: PathBuf, repos: Vec<PathBuf> },
+    /// Deletes a worktree, or a folder with worktrees in it, then the
+    /// records of these worktrees in their repositories. The delete asks git
+    /// once more whether work would be lost.
+    RemoveWorktree { path: PathBuf },
+    /// Deletes a clone of a repository that has another clone, `kept`. The
+    /// delete asks git once more whether work would be lost.
+    RemoveClone { path: PathBuf, kept: PathBuf },
     /// Runs a program with its arguments: the tool that owns the data
     /// deletes it, so its own records stay right.
     Run(Vec<String>),
@@ -71,6 +78,9 @@ pub struct Item {
     pub busy: Option<String>,
     /// A fact the person should know before deleting, shown under the item.
     pub note: Option<String>,
+    /// The item starts without a tick: its delete costs more than a new
+    /// build or download, so the person picks it.
+    pub optional: bool,
     pub action: Action,
 }
 
@@ -78,7 +88,9 @@ impl Item {
     pub fn new(rule: &str, key: &str, label: impl Into<String>, action: Action) -> Self {
         let paths = match &action {
             Action::Remove(paths) => paths.clone(),
-            Action::RemoveWorktree { path, .. } => vec![path.clone()],
+            Action::RemoveWorktree { path } | Action::RemoveClone { path, .. } => {
+                vec![path.clone()]
+            }
             Action::Run(_) => Vec::new(),
         };
         let detail = paths
@@ -94,6 +106,7 @@ impl Item {
             newest: None,
             busy: None,
             note: None,
+            optional: false,
             action,
         }
     }
@@ -118,6 +131,11 @@ impl Item {
         if self.busy.is_none() {
             self.busy = reason;
         }
+        self
+    }
+
+    pub fn optional(mut self, optional: bool) -> Self {
+        self.optional = optional;
         self
     }
 
