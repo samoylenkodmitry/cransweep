@@ -515,7 +515,7 @@ fn builds(env: &Env) -> Vec<Item> {
             "builds",
             &folder.to_string_lossy(),
             // The folder above such output is often no project.
-            if *kind == CARGO_OUTPUT {
+            if *kind == CARGO_OUTPUT && name(folder) != "target" {
                 format!("{}  {kind}", name(folder))
             } else {
                 format!("{}  {kind}", name(project))
@@ -1928,6 +1928,7 @@ mod tests {
             &results,
             &code.join("ui-target"),
             &code.join("mixed"),
+            &code.join("moved/target"),
         ] {
             cargo_output(folder);
         }
@@ -1949,14 +1950,18 @@ mod tests {
         fs::remove_file(code.join("untagged/CACHEDIR.TAG")).unwrap();
 
         let items = builds(&env(&fixture.root, vec![process("zsh", None)]));
-        assert_eq!(items.len(), 4, "{items:#?}");
+        assert_eq!(items.len(), 5, "{items:#?}");
         let of = |label: &str| {
             let item = by_label(&items, label);
             assert_eq!(item.busy, None);
             (item.optional, item.note.clone().unwrap_or_default())
         };
         assert_eq!(of("target-linux  Cargo output"), (false, String::new()));
-        for label in ["host  Cargo output", "ui-target  Cargo output"] {
+        for label in [
+            "host  Cargo output",
+            "ui-target  Cargo output",
+            "moved  Cargo output",
+        ] {
             let (optional, note) = of(label);
             assert!(optional && note.starts_with("It is outside its project"));
         }
