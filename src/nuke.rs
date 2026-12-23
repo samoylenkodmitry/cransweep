@@ -4,7 +4,7 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::checkout::{self, Kind};
@@ -87,18 +87,22 @@ fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progres
         }
         Action::RemoveWorktree { path } => {
             // Other deletes can run for minutes between the scan and here.
-            if let Some(reason) = checkout::review_folder(path).blocker {
+            let repositories = fsutil::measure(path).repositories;
+            if let Some(reason) = checkout::review(path, &repositories, None).blocker {
                 failures.push(format!("it stays, {reason}"));
                 return failures;
             }
-            let checkouts = checkout::inside(path);
+            let trees: Vec<(PathBuf, PathBuf)> = repositories
+                .into_iter()
+                .filter_map(|tree| match checkout::kind(&tree)? {
+                    Kind::Worktree { repo, .. } => Some((tree, repo)),
+                    Kind::Clone | Kind::Bare => None,
+                })
+                .collect();
             remove(path, progress, report, &mut failures);
             // Only the records of the worktrees that went. `git worktree
             // prune` would also drop those on a disk that is not mounted.
-            for (tree, kind) in checkouts {
-                let Kind::Worktree { repo, .. } = kind else {
-                    continue;
-                };
+            for (tree, repo) in trees {
                 if tree.exists() || !repo.exists() {
                     continue;
                 }
@@ -113,12 +117,8 @@ fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progres
                 failures.push(format!("{} is gone", fsutil::tilde(kept)));
                 return failures;
             }
-            if let Some(reason) = checkout::review_clone(path, Some(kept)).blocker {
+            if let Some(reason) = checkout::review_now(path, Some(kept)).blocker {
                 failures.push(format!("it stays, {reason}"));
-                return failures;
-            }
-            if checkout::inside(path).len() > 1 {
-                failures.push("it stays, another checkout is inside it".to_owned());
                 return failures;
             }
             remove(path, progress, report, &mut failures);
@@ -148,7 +148,8 @@ fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progres
 // Deletes `root` with everything under it, after the guard below. An entry
 // that can't be removed goes into `failures` and the rest still goes. A
 // folder without write or read permission inside `root` gets it first; a
-// file locked with the user immutable flag gets unlocked.
+// file locked with the user immutable flag gets unlocked. The files of a
+// disk that is mounted at `root` or inside it stay.
 fn remove(
     root: &Path,
     progress: &mut Progress,
@@ -181,6 +182,11 @@ fn remove(
     }
     // Folders are removed after their contents: a folder goes back on the
     // stack, marked, before its subfolders.
+    if fsutil::is_mount(root, &meta) {
+        failures.push(mounted(root));
+        return;
+    }
+    let device = meta.dev();
     let mut stack = vec![(root.to_path_buf(), meta, false)];
     while let Some((dir, dir_meta, emptied)) = stack.pop() {
         if emptied {
@@ -235,6 +241,10 @@ fn remove(
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
+            if meta.dev() != device {
+                failures.push(mounted(&path));
+                continue;
+            }
             if meta.is_dir() {
                 stack.push((path, meta, false));
                 continue;
@@ -245,6 +255,10 @@ fn remove(
             }
         }
     }
+}
+
+fn mounted(path: &Path) -> String {
+    format!("another disk is mounted at {}", fsutil::tilde(path))
 }
 
 const CARGO_MARKER: &str = ".cargo-ok";
@@ -492,6 +506,39 @@ mod tests {
         assert_eq!(outcome.deleted, 1, "{:?}", outcome.errors);
         assert!(!copy.exists());
         assert!(fixture.repo.join("Cargo.toml").exists());
+    }
+
+    #[test]
+    fn a_mounted_disk_keeps_its_files() {
+        let dir = scratch("mounted");
+        let folder = dir.join("session");
+        let volume = folder.join("volume");
+        let image = dir.join("disk.dmg");
+        fs::create_dir_all(&volume).unwrap();
+        fs::write(folder.join("file"), b"goes").unwrap();
+        let hdiutil = |args: &[&str]| {
+            let result = Command::new("hdiutil").args(args).output().unwrap();
+            assert!(result.status.success(), "hdiutil {args:?}: {result:?}");
+        };
+        let (image, mount) = (image.to_str().unwrap(), volume.to_str().unwrap());
+        hdiutil(&[
+            "create", "-size", "2m", "-fs", "HFS+", "-volname", "t", image,
+        ]);
+        hdiutil(&["attach", "-nobrowse", "-mountpoint", mount, image]);
+        fs::write(volume.join("photo"), b"stays").unwrap();
+        let found = fsutil::measure(&folder).mount;
+        let outcome = nuke(
+            &[item(Action::Remove(vec![folder.clone(), volume.clone()]))],
+            &mut |_| {},
+        );
+        let kept = volume.join("photo").exists();
+        hdiutil(&["detach", "-force", mount]);
+        assert_eq!(found, Some(volume.clone()));
+        assert!(kept, "the delete went into the mounted disk");
+        assert!(!folder.join("file").exists());
+        assert_eq!(outcome.deleted, 0);
+        assert!(outcome.errors[0].contains("another disk is mounted"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

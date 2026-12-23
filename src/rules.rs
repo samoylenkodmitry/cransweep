@@ -47,7 +47,7 @@ impl Env {
         let known = |folder: &Path| {
             sizes
                 .get(folder)
-                .map(|size| *size.get_or_init(|| fsutil::measure(folder)))
+                .map(|size| size.get_or_init(|| fsutil::measure(folder)).clone())
         };
         known(path).unwrap_or_else(|| fsutil::measure_with(path, &known))
     }
@@ -120,6 +120,9 @@ pub struct Rule {
     pub fresh_for: Option<Duration>,
     /// Smaller items are not shown.
     pub min_bytes: u64,
+    /// The items can hold the work of the person in git checkouts. A scan
+    /// and a delete ask git about each of them.
+    pub asks_git: bool,
     pub find: fn(&Env) -> Vec<Item>,
 }
 
@@ -142,6 +145,7 @@ pub const RULES: &[Rule] = &[
                 and takes longer once.",
         fresh_for: Some(Duration::from_secs(20 * 60)),
         min_bytes: 10 * MB,
+        asks_git: true,
         find: builds,
     },
     Rule {
@@ -153,6 +157,7 @@ pub const RULES: &[Rule] = &[
                 the last 8 hours, or when it has uncommitted files or commits on no branch.",
         fresh_for: Some(Duration::from_secs(8 * 3_600)),
         min_bytes: 0,
+        asks_git: true,
         find: codex_worktrees,
     },
     Rule {
@@ -166,6 +171,7 @@ pub const RULES: &[Rule] = &[
                 8 hours.",
         fresh_for: Some(Duration::from_secs(8 * 3_600)),
         min_bytes: 0,
+        asks_git: true,
         find: worktrees,
     },
     Rule {
@@ -174,10 +180,11 @@ pub const RULES: &[Rule] = &[
         category: Category::Checkouts,
         icon: icons::COPY,
         about: "Second clones of a repository that has another clone on this Mac. One stays \
-                when it has uncommitted files, stashes or commits that are not pushed. \
-                None has a tick, so pick the ones you no longer need.",
+                when it has uncommitted files, stashes or commits that the server did not \
+                have at the last fetch. None has a tick, so pick the ones you no longer need.",
         fresh_for: Some(Duration::from_secs(24 * 3_600)),
         min_bytes: 0,
+        asks_git: true,
         find: clones,
     },
     Rule {
@@ -190,6 +197,7 @@ pub const RULES: &[Rule] = &[
                 has work that is not saved.",
         fresh_for: Some(Duration::from_secs(24 * 3_600)),
         min_bytes: MB,
+        asks_git: true,
         find: agent_scratch,
     },
     Rule {
@@ -201,6 +209,7 @@ pub const RULES: &[Rule] = &[
                 The next job clones and builds again. They wait while a job runs.",
         fresh_for: None,
         min_bytes: MB,
+        asks_git: false,
         find: ci,
     },
     Rule {
@@ -212,6 +221,7 @@ pub const RULES: &[Rule] = &[
                 The app deletes its copy when it quits normally. Copies from crashes stay.",
         fresh_for: None,
         min_bytes: 0,
+        asks_git: false,
         find: browser_clones,
     },
     Rule {
@@ -223,6 +233,7 @@ pub const RULES: &[Rule] = &[
                 A cache of a running app waits.",
         fresh_for: Some(Duration::from_secs(10 * 60)),
         min_bytes: 100 * MB,
+        asks_git: false,
         find: app_caches,
     },
     Rule {
@@ -235,6 +246,7 @@ pub const RULES: &[Rule] = &[
                 Folders changed in the last day stay.",
         fresh_for: None,
         min_bytes: MB,
+        asks_git: false,
         find: metal_archives,
     },
     Rule {
@@ -246,6 +258,7 @@ pub const RULES: &[Rule] = &[
                 keep. The tools download or compute them again.",
         fresh_for: Some(Duration::from_secs(10 * 60)),
         min_bytes: 50 * MB,
+        asks_git: false,
         find: package_caches,
     },
     Rule {
@@ -257,6 +270,7 @@ pub const RULES: &[Rule] = &[
                 the ones it needs. They wait while Cargo runs.",
         fresh_for: None,
         min_bytes: MB,
+        asks_git: false,
         find: cargo,
     },
     Rule {
@@ -268,6 +282,7 @@ pub const RULES: &[Rule] = &[
                 makes or downloads them again. Its downloaded dependencies have no tick.",
         fresh_for: Some(Duration::from_secs(20 * 60)),
         min_bytes: MB,
+        asks_git: false,
         find: gradle,
     },
     Rule {
@@ -279,6 +294,7 @@ pub const RULES: &[Rule] = &[
                 rustup installs a toolchain again when a project asks for it.",
         fresh_for: None,
         min_bytes: 0,
+        asks_git: false,
         find: rust_toolchains,
     },
     Rule {
@@ -290,6 +306,7 @@ pub const RULES: &[Rule] = &[
                 a newer version here and are not installed any more.",
         fresh_for: Some(Duration::from_secs(7 * 24 * 3_600)),
         min_bytes: MB,
+        asks_git: false,
         find: old_ides,
     },
     Rule {
@@ -302,6 +319,7 @@ pub const RULES: &[Rule] = &[
                 downloads them again.",
         fresh_for: Some(Duration::from_secs(20 * 60)),
         min_bytes: MB,
+        asks_git: false,
         find: xcode,
     },
     Rule {
@@ -313,6 +331,7 @@ pub const RULES: &[Rule] = &[
                 that no emulator uses. The SDK manager downloads them again.",
         fresh_for: None,
         min_bytes: MB,
+        asks_git: false,
         find: android,
     },
 ];
@@ -464,13 +483,6 @@ impl Tree {
             sizes,
         }
     }
-
-    // Whether a checkout other than `dir` is inside `dir`.
-    fn holds_checkout(&self, dir: &Path) -> bool {
-        self.checkouts
-            .iter()
-            .any(|other| other.path != dir && other.path.starts_with(dir))
-    }
 }
 
 // ---- Build folders -------------------------------------------------------
@@ -486,7 +498,8 @@ fn builds(env: &Env) -> Vec<Item> {
             kind,
             in_git,
         } = build;
-        if git_tracked(project, &name(folder)) {
+        let state = git_state(project, &name(folder));
+        if state == GitState::Tracked {
             return None;
         }
         let editor =
@@ -503,6 +516,9 @@ fn builds(env: &Env) -> Vec<Item> {
         Some(if *kind == NPM_PACKAGES {
             item.optional(true)
                 .with_note("The project needs an install by its package manager afterwards.")
+        } else if *in_git && state != GitState::Ignored {
+            item.optional(true)
+                .with_note("Git does not ignore this folder, so it can hold source files.")
         } else if !in_git {
             // Such as the copy of a project that a test run kept.
             item.optional(true).with_note(
@@ -554,11 +570,25 @@ pub fn build_kind(parent: &Path, child: &str) -> Option<&'static str> {
     }
 }
 
-// Whether git tracks files in `parent/child`: then the folder is source,
-// such as the build scripts of the Flutter engine.
-fn git_tracked(parent: &Path, child: &str) -> bool {
-    checkout::git(parent, &["ls-files", "--", child])
-        .is_some_and(|listed| !listed.trim().is_empty())
+// What git says about a folder with the name of build output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitState {
+    /// Git has files of it: the folder is source, such as the build scripts
+    /// of the Flutter engine.
+    Tracked,
+    Ignored,
+    /// The folder is new to git, or git can't read the repository.
+    Unknown,
+}
+
+fn git_state(parent: &Path, child: &str) -> GitState {
+    match checkout::git(parent, &["ls-files", "--", child]) {
+        Some(listed) if !listed.trim().is_empty() => GitState::Tracked,
+        Some(_) if checkout::git(parent, &["check-ignore", "-q", "--", child]).is_some() => {
+            GitState::Ignored
+        }
+        _ => GitState::Unknown,
+    }
 }
 
 // ---- Worktrees and clones ------------------------------------------------
@@ -567,36 +597,22 @@ const CODEX_WORKTREES: &str = ".codex/worktrees";
 
 fn worktrees(env: &Env) -> Vec<Item> {
     let codex = env.path(CODEX_WORKTREES);
-    let trees: Vec<(&Path, &Path, &Path)> = env
+    let trees: Vec<(&Path, &Path)> = env
         .tree()
         .checkouts
         .iter()
         .filter(|checkout| !checkout.path.starts_with(&codex))
         .filter(|checkout| nuke::guard(&checkout.path).is_ok())
         .filter_map(|checkout| match &checkout.kind {
-            Kind::Worktree { gitdir, repo } => {
-                Some((checkout.path.as_path(), gitdir.as_path(), repo.as_path()))
-            }
-            Kind::Clone => None,
+            Kind::Worktree { repo, .. } => Some((checkout.path.as_path(), repo.as_path())),
+            Kind::Clone | Kind::Bare => None,
         })
         .collect();
-    fsutil::parallel(&trees, |(path, gitdir, repo)| {
-        let review = checkout::review_worktree(path, gitdir, repo);
-        let holds = env
-            .tree()
-            .holds_checkout(path)
-            .then(|| "another checkout is inside it".to_owned());
-        let mut notes = Vec::new();
-        let mut optional = !review.only_here.is_empty();
-        if review.blocker.is_none() {
-            let branch = checkout::branch(path);
-            let progress = checkout::progress(path);
-            optional |=
-                branch.is_none() || !matches!(progress, Progress::Merged { .. } | Progress::Gone);
-            notes.push(branch_note(branch.as_deref(), &progress));
-            notes.extend(review.note());
-        }
-        let item = Item::new(
+    fsutil::parallel(&trees, |(path, repo)| {
+        let branch = checkout::branch(path);
+        let progress = checkout::progress(path);
+        let merged = matches!(progress, Progress::Merged { .. } | Progress::Gone);
+        Item::new(
             "worktrees",
             &path.to_string_lossy(),
             format!("{}  {}", name(repo), name(path)),
@@ -604,15 +620,9 @@ fn worktrees(env: &Env) -> Vec<Item> {
                 path: path.to_path_buf(),
             },
         )
-        .busy(review.blocker)
-        .busy(holds)
         .busy(env.used_by(path))
-        .optional(optional);
-        if notes.is_empty() {
-            item
-        } else {
-            item.with_note(notes.join(" "))
-        }
+        .optional(branch.is_none() || !merged)
+        .with_note(branch_note(branch.as_deref(), &progress))
     })
 }
 
@@ -676,19 +686,10 @@ fn clones(env: &Env) -> Vec<Item> {
         );
     }
     fsutil::parallel(&pairs, |(origin, path, kept)| {
-        let review = checkout::review_clone(path, Some(kept));
-        let holds = tree
-            .holds_checkout(path)
-            .then(|| "another checkout is inside it".to_owned());
         let lends = lenders
             .iter()
             .any(|lender| lender.starts_with(path))
             .then(|| "another clone reads its objects".to_owned());
-        let mut note = format!("{} stays. Both are clones of {origin}.", tilde(kept));
-        if let Some(files) = review.note() {
-            note.push(' ');
-            note.push_str(&files);
-        }
         Item::new(
             "clones",
             &path.to_string_lossy(),
@@ -698,12 +699,13 @@ fn clones(env: &Env) -> Vec<Item> {
                 kept: kept.to_path_buf(),
             },
         )
-        .busy(review.blocker)
-        .busy(holds)
         .busy(lends)
         .busy(env.used_by(path))
         .optional(true)
-        .with_note(note)
+        .with_note(format!(
+            "{} stays. Both are clones of {origin}.",
+            tilde(kept)
+        ))
     })
 }
 
@@ -729,38 +731,24 @@ fn object_lenders(clones: &[&Path]) -> Vec<PathBuf> {
 
 fn codex_worktrees(env: &Env) -> Vec<Item> {
     fsutil::parallel(&subdirs(&env.path(CODEX_WORKTREES)), |task| {
-        let review = checkout::review_folder(task);
-        let repos = worktree_repos(task);
         let key = name(task);
-        let projects: Vec<String> = repos.iter().map(|repo| name(repo)).collect();
-        let item = Item::new(
+        // A task folder is a worktree or holds some.
+        let mut projects: Vec<String> = std::iter::once(task.clone())
+            .chain(subdirs(task))
+            .filter_map(|dir| match checkout::kind(&dir)? {
+                Kind::Worktree { repo, .. } => Some(name(&repo)),
+                Kind::Clone | Kind::Bare => Some(name(&dir)),
+            })
+            .collect();
+        projects.dedup();
+        Item::new(
             "codex-worktrees",
             &key,
             format!("{key}  {}", projects.join(", ")).trim_end(),
             Action::RemoveWorktree { path: task.clone() },
         )
-        .optional(!review.only_here.is_empty())
-        .busy(review.blocker.clone())
-        .busy(env.used_by(task));
-        match review.note() {
-            Some(note) => item.with_note(note),
-            None => item,
-        }
+        .busy(env.used_by(task))
     })
-}
-
-// The repositories whose worktrees a task folder holds.
-fn worktree_repos(folder: &Path) -> Vec<PathBuf> {
-    let mut repos: Vec<PathBuf> = checkout::inside(folder)
-        .into_iter()
-        .filter_map(|(_, kind)| match kind {
-            Kind::Worktree { repo, .. } => Some(repo),
-            Kind::Clone => None,
-        })
-        .collect();
-    repos.sort();
-    repos.dedup();
-    repos
 }
 
 fn agent_scratch(env: &Env) -> Vec<Item> {
@@ -800,10 +788,7 @@ fn scratch_folders(env: &Env, root: &Path) -> Vec<Item> {
                 path: session.clone(),
             },
         )
-        .busy(
-            env.used_by(session)
-                .or_else(|| checkout::review_folder(session).blocker),
-        )
+        .busy(env.used_by(session))
     })
 }
 
@@ -949,7 +934,7 @@ fn clone_estimate(copies: &[PathBuf]) -> (u64, usize) {
     let bytes = versions
         .iter()
         .filter(|(version, _)| !installed.contains(version))
-        .map(|(_, copy)| fsutil::measure(copy).0)
+        .map(|(_, copy)| fsutil::measure(copy).bytes)
         .sum();
     (bytes, unique)
 }
@@ -1672,6 +1657,13 @@ mod tests {
         }
     }
 
+    // The items of a rule two days from now, when the files that a test just
+    // wrote are old.
+    fn later(id: &str, env: &mut Env) -> Vec<Item> {
+        env.now = SystemTime::now() + Duration::from_secs(48 * 3_600);
+        crate::store::scan_rule(rule(id).unwrap(), env)
+    }
+
     fn by_label<'a>(items: &'a [Item], label: &str) -> &'a Item {
         items
             .iter()
@@ -1693,7 +1685,7 @@ mod tests {
         let detached = fixture.worktree("detached");
         checkout::tests::run(&detached, &["checkout", "-q", "--detach"]);
         let shell = process("-zsh", Some(&used.join("src")));
-        let items = worktrees(&env(&fixture.root, vec![shell]));
+        let items = later("worktrees", &mut env(&fixture.root, vec![shell]));
         assert_eq!(items.len(), 6);
         let state = |label: &str| {
             let item = by_label(&items, &format!("app  {label}"));
@@ -1731,7 +1723,7 @@ mod tests {
             checkout::tests::run(clone, &["remote", "set-url", "origin", address]);
         }
         let processes = vec![process("zsh", None)];
-        let items = clones(&env(&fixture.root, processes.clone()));
+        let items = later("clones", &mut env(&fixture.root, processes.clone()));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].busy, None);
         assert!(items[0].optional);
@@ -1754,7 +1746,7 @@ mod tests {
                 shared.to_str().unwrap(),
             ],
         );
-        let items = clones(&env(&fixture.root, processes));
+        let items = later("clones", &mut env(&fixture.root, processes));
         assert_eq!(
             items[0].busy.as_deref(),
             Some("another clone reads its objects")
@@ -1765,7 +1757,6 @@ mod tests {
     fn scratch_folders_are_session_folders_only() {
         let fixture = Fixture::new("rule-scratch");
         let root = fixture.root.join("scratch");
-        let dirty = root.join("s/42");
         for folder in [
             "s/41",
             &format!("{}/43", name(&fixture.root)),
@@ -1774,21 +1765,43 @@ mod tests {
         ] {
             fs::create_dir_all(root.join(folder)).unwrap();
         }
-        fs::create_dir_all(&dirty).unwrap();
-        let tree = dirty.join("scratchpad");
-        checkout::tests::run(
-            &fixture.repo,
-            &["worktree", "add", "-q", "-b", "x", tree.to_str().unwrap()],
-        );
-        fs::write(tree.join("new.rs"), b"new").unwrap();
         let items = scratch_folders(&env(&fixture.root, vec![process("zsh", None)]), &root);
-        assert_eq!(items.len(), 4);
-        assert_eq!(by_label(&items, "Claude session  43").busy, None);
+        assert_eq!(items.len(), 3);
         assert_eq!(by_label(&items, "Claude session  41").busy, None);
+        assert_eq!(by_label(&items, "Claude session  43").busy, None);
         assert_eq!(by_label(&items, "app  0a1b2c3d").busy, None);
-        let held = by_label(&items, "Claude session  42");
-        assert!(held.busy.as_deref().unwrap().contains("not committed"));
-        assert_eq!(held.action, Action::RemoveWorktree { path: dirty });
+    }
+
+    #[test]
+    fn a_clone_in_a_task_folder_takes_its_tick_or_holds_it() {
+        let fixture = Fixture::new("rule-task");
+        let origin = fixture.root.join("origin.git");
+        let tasks = fixture.root.join(CODEX_WORKTREES);
+        for task in ["clean", "key", "dirty"] {
+            let dir = tasks.join(task).join("app");
+            checkout::tests::run(
+                &fixture.root,
+                &[
+                    "clone",
+                    "-q",
+                    origin.to_str().unwrap(),
+                    dir.to_str().unwrap(),
+                ],
+            );
+        }
+        fs::write(tasks.join("key/app/release.key"), b"key").unwrap();
+        fs::write(tasks.join("dirty/app/new.rs"), b"new").unwrap();
+        let processes = vec![process("zsh", None)];
+        let items = later("codex-worktrees", &mut env(&fixture.root, processes));
+        let clean = by_label(&items, "clean  app");
+        assert_eq!((&clean.busy, clean.optional), (&None, false));
+        let key = by_label(&items, "key  app");
+        assert_eq!((&key.busy, key.optional), (&None, true));
+        assert!(key.note.as_deref().unwrap().contains("app/release.key"));
+        assert_eq!(
+            by_label(&items, "dirty  app").busy.as_deref(),
+            Some("app: 1 file is not committed")
+        );
     }
 
     #[test]
@@ -1815,6 +1828,19 @@ mod tests {
         let items = builds(&env(&fixture.root, vec![process("zsh", None)]));
         assert!(!by_label(&items, "app  Cargo target").optional);
         assert!(by_label(&items, "evidence  Cargo target").optional);
+        // The same folder when git does not ignore it.
+        fs::write(fixture.repo.join(".gitignore"), b"").unwrap();
+        fs::write(fixture.repo.join("target/build.rs"), b"source").unwrap();
+        let processes = vec![process("zsh", None)];
+        let items = builds(&env(&fixture.root, processes.clone()));
+        assert!(by_label(&items, "app  Cargo target").optional);
+        checkout::tests::commit(&fixture.repo, "track the folder");
+        let items = builds(&env(&fixture.root, processes.clone()));
+        assert!(items.iter().all(|item| item.label != "app  Cargo target"));
+        // A tracked folder in a repository that git can't read any more.
+        fs::remove_file(fixture.repo.join(".git/HEAD")).unwrap();
+        let items = builds(&env(&fixture.root, processes));
+        assert!(by_label(&items, "app  Cargo target").optional);
     }
 
     #[test]

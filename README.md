@@ -7,7 +7,7 @@ Each kind of trash has a rule in `src/rules.rs`:
 
 | Rule | What it finds | In use when |
 | --- | --- | --- |
-| Build folders | the build output of Cargo, Gradle, CMake, SwiftPM and Flutter projects, `.cxx`, `.dart_tool`, `.godot` and `node_modules` under the home folder, outside Desktop, Documents, Downloads and Library. A folder that git tracks is source and stays. `node_modules` needs a lock file beside it and has no tick. A project outside git has no tick either, as a new build can differ from the one you kept. | it changed in the last 20 minutes, or a process uses it. Cargo rewrites `.rustc_info.json` at each run, so that file does not count. |
+| Build folders | the build output of Cargo, Gradle, CMake, SwiftPM and Flutter projects, `.cxx`, `.dart_tool`, `.godot` and `node_modules` under the home folder, outside Desktop, Documents, Downloads and Library. A folder that git tracks is source and stays. `node_modules` needs a lock file beside it and has no tick. A folder that git does not ignore can hold source, so it has no tick. A project outside git has no tick either, as a new build can differ from the one you kept. | it changed in the last 20 minutes, or a process uses it. Cargo rewrites `.rustc_info.json` at each run, so that file does not count. |
 | Codex worktrees | `~/.codex/worktrees/*`. A delete also removes the record of the worktree in its repository. | it changed in the last 8 hours, a process uses it or git has no copy of its work |
 | Old git worktrees | the other folders that `git worktree add` made. A worktree has a tick when the main branch has its commits or the server deleted its branch after a push. | it changed in the last 8 hours, a process uses it or git has no copy of its work |
 | Duplicate clones | clones of a repository that has another clone. The clone with the most worktrees stays, then the one that was used last. The others have no tick. | it changed in the last day, a process or another clone uses it or git has no copy of its work |
@@ -29,10 +29,13 @@ Items in use show a warning with the reason and are never deleted. An item witho
 A checkout stays when it has one of these:
 
 - files that are not committed
-- a commit on no branch, or in a clone a commit that is neither pushed nor in the clone that stays
+- a commit on no branch
+- in a clone, a commit of a branch or a tag that is neither pushed nor in the clone that stays
 - a stash, in a clone
 - a rebase, merge or bisect that is not finished
-- submodules, a `git worktree lock` or another checkout inside it
+- submodules or a `git worktree lock`
+
+The same holds for every checkout inside the folder that goes, also in a build folder. A bare repository with commits always stays. So does everything on a disk that is mounted inside such a folder.
 
 The branch of a deleted worktree stays in its repository. Git ignores some files that no build makes again, such as keys. A checkout with such files loses its tick and names them, unless the other checkout has the same file. Cransweep asks git again right before it deletes a checkout. It reads the last known state of the server and fetches nothing.
 

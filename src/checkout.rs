@@ -2,6 +2,7 @@
 //! only reads: `--no-optional-locks` keeps `git status` from writing the
 //! index, which would make each scan look like work in the checkout.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,8 @@ pub enum Kind {
     /// A folder that `git worktree add` made. `gitdir` holds its HEAD and
     /// index inside the repository `repo`.
     Worktree { gitdir: PathBuf, repo: PathBuf },
+    /// A repository without files of a checkout.
+    Bare,
 }
 
 /// What git says about a delete of a checkout.
@@ -75,11 +78,15 @@ pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
     fsutil::output("git", &all)
 }
 
-/// The kind of the checkout at `dir`. `None` for a folder without `.git`
-/// and for a submodule, which belongs to the checkout around it.
+/// The kind of the checkout at `dir`. `None` for a folder that is no
+/// repository and for a submodule, which belongs to the checkout around it.
 pub fn kind(dir: &Path) -> Option<Kind> {
     let dot_git = dir.join(".git");
-    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        let bare =
+            dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir();
+        return bare.then_some(Kind::Bare);
+    };
     if meta.is_dir() {
         // Git takes a folder without HEAD for no repository. macOS leaves
         // such ones in /private/tmp, where it deletes old files.
@@ -102,50 +109,49 @@ pub fn kind(dir: &Path) -> Option<Kind> {
     Some(Kind::Worktree { gitdir, repo })
 }
 
-/// Every checkout in `folder`, the folder itself included. A checkout can
-/// hold others. The walk skips build output.
-pub fn inside(folder: &Path) -> Vec<(PathBuf, Kind)> {
-    let mut found = Vec::new();
-    let mut stack = vec![folder.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        stack.extend(subdirs(&dir).into_iter().filter(|child| {
-            let child = name(child);
-            child != ".git" && build_kind(&dir, &child).is_none()
-        }));
-        if let Some(kind) = kind(&dir) {
-            found.push((dir, kind));
-        }
-    }
-    found.sort_by(|a, b| a.0.cmp(&b.0));
-    found
-}
-
-/// What a delete of a task folder with checkouts in it would lose. The
-/// folder can also be a worktree itself.
-pub fn review_folder(folder: &Path) -> Review {
+/// What a delete of `folder` would lose. `repositories` are the ones that
+/// `fsutil::measure` found in it. `kept` is another clone of the repository
+/// at `folder`, which stays.
+pub fn review(folder: &Path, repositories: &[PathBuf], kept: Option<&Path>) -> Review {
     let mut review = Review::default();
-    for (dir, kind) in &inside(folder) {
-        let part = match kind {
-            Kind::Worktree { gitdir, repo } => review_worktree(dir, gitdir, repo),
-            Kind::Clone => review_clone(dir, None),
+    for dir in repositories {
+        let path = dir.strip_prefix(folder).unwrap_or(dir);
+        let own = path.as_os_str().is_empty();
+        let part = match kind(dir) {
+            Some(Kind::Worktree { gitdir, repo }) => review_worktree(dir, &gitdir, &repo),
+            Some(Kind::Clone) => review_clone(dir, kept.filter(|_| own)),
+            Some(Kind::Bare) => review_bare(dir),
+            None => continue,
         };
-        let prefix = if dir == folder {
-            String::new()
-        } else {
-            let path = dir.strip_prefix(folder).unwrap_or(dir);
-            format!("{}/", path.display())
+        let place = |text: String, joint: &str| {
+            if own {
+                text
+            } else {
+                format!("{}{joint}{text}", path.display())
+            }
         };
         if review.blocker.is_none() {
-            review.blocker = part.blocker.map(|reason| match prefix.as_str() {
-                "" => reason,
-                prefix => format!("{}: {reason}", prefix.trim_end_matches('/')),
-            });
+            review.blocker = part.blocker.map(|reason| place(reason, ": "));
         }
         review
             .only_here
-            .extend(part.only_here.iter().map(|file| format!("{prefix}{file}")));
+            .extend(part.only_here.into_iter().map(|file| place(file, "/")));
     }
     review
+}
+
+/// `review` after a new walk of `folder`.
+pub fn review_now(folder: &Path, kept: Option<&Path>) -> Review {
+    review(folder, &fsutil::measure(folder).repositories, kept)
+}
+
+// A bare repository does not record what it pushed. One with a commit can
+// hold the only copy.
+fn review_bare(dir: &Path) -> Review {
+    match git(dir, &["for-each-ref", "--count=1"]) {
+        Some(refs) if refs.trim().is_empty() => Review::default(),
+        _ => Review::blocked("a bare repository can hold the only copy of its commits"),
+    }
 }
 
 /// What a delete of the worktree at `dir` would lose. Commits on a branch
@@ -206,29 +212,41 @@ pub fn review_clone(dir: &Path, kept: Option<&Path>) -> Review {
         }
         None => return Review::blocked("git can't list its stashes"),
     }
-    let Some(tips) = git(
+    // The commits that no branch of the server had at the last fetch.
+    let Some(unsaved) = git(dir, &["rev-list", "--all", "HEAD", "--not", "--remotes"]) else {
+        return Review::blocked("git can't list its commits");
+    };
+    let unsaved: HashSet<&str> = unsaved.lines().collect();
+    let Some(refs) = git(
         dir,
         &[
             "for-each-ref",
-            "--format=%(objectname) %(refname:short)",
-            "refs/heads",
+            "--format=%(objectname) %(*objectname) %(refname)",
         ],
     ) else {
         return Review::blocked("git can't list its branches");
     };
-    let tips = tips
+    let head = git(dir, &["rev-parse", "HEAD"]).unwrap_or_default();
+    let tips = refs
         .lines()
-        .filter_map(|line| line.split_once(' '))
-        .chain(std::iter::once(("HEAD", "HEAD")));
-    for (commit, branch) in tips {
-        let Some(commit) = git(dir, &["rev-parse", "--verify", "-q", commit]) else {
-            return Review::blocked(format!("git can't read {branch}"));
-        };
-        let commit = commit.trim();
-        let saved = on_a_ref(dir, commit, &["refs/remotes"])
-            || kept.is_some_and(|kept| on_a_ref(kept, commit, &["refs/heads", "refs/remotes"]));
+        .filter_map(|line| {
+            let mut words = line.split(' ');
+            let (object, peeled, name) = (words.next()?, words.next()?, words.next()?);
+            // An annotated tag is an object of its own that names a commit.
+            Some((if peeled.is_empty() { object } else { peeled }, name))
+        })
+        .filter(|(_, name)| !name.starts_with("refs/remotes/"))
+        .chain(std::iter::once((head.trim(), "HEAD")));
+    for (commit, name) in tips {
+        let saved = !unsaved.contains(commit)
+            || kept.is_some_and(|kept| {
+                on_a_ref(kept, commit, &["refs/heads", "refs/remotes", "refs/tags"])
+            });
         if !saved {
-            return Review::blocked(format!("{branch} has commits that are not pushed"));
+            let name = name
+                .trim_start_matches("refs/heads/")
+                .trim_start_matches("refs/tags/");
+            return Review::blocked(format!("{name} has commits that are not pushed"));
         }
     }
     review_files(dir, kept)
@@ -660,10 +678,10 @@ pub mod tests {
             &fixture.repo,
             &["worktree", "add", "-q", "-b", "t", dir.to_str().unwrap()],
         );
-        assert_eq!(review_folder(&task), Review::default());
+        assert_eq!(review_now(&task, None), Review::default());
         fs::write(dir.join("new.rs"), b"new").unwrap();
         assert_eq!(
-            review_folder(&task).blocker.as_deref(),
+            review_now(&task, None).blocker.as_deref(),
             Some("app: 1 file is not committed")
         );
     }
@@ -685,11 +703,10 @@ pub mod tests {
             &fixture.repo,
             &["worktree", "add", "-q", "-b", "n", nested.to_str().unwrap()],
         );
-        assert_eq!(inside(&task).len(), 2);
-        assert_eq!(review_folder(&task).blocker, None);
+        assert_eq!(review_now(&task, None).blocker, None);
         fs::write(nested.join("new.rs"), b"new").unwrap();
         assert_eq!(
-            review_folder(&task).blocker.as_deref(),
+            review_now(&task, None).blocker.as_deref(),
             Some("a/b/c/d/e/local.txt/nested: 1 file is not committed")
         );
     }
@@ -701,15 +718,76 @@ pub mod tests {
         let empty = task.join("repo");
         fs::create_dir_all(&empty).unwrap();
         run(&empty, &["init", "-q", "-b", "main"]);
-        assert_eq!(review_folder(&task), Review::default());
+        assert_eq!(review_now(&task, None), Review::default());
         fs::create_dir_all(task.join("rest/.git/objects")).unwrap();
         assert_eq!(kind(&task.join("rest")), None);
-        assert_eq!(review_folder(&task), Review::default());
+        assert_eq!(review_now(&task, None), Review::default());
         commit(&empty, "first");
         assert_eq!(
-            review_folder(&task).blocker.as_deref(),
+            review_now(&task, None).blocker.as_deref(),
             Some("repo: main has commits that are not pushed")
         );
+    }
+
+    #[test]
+    fn a_checkout_in_build_output_counts() {
+        let fixture = Fixture::new("in-target");
+        let outer = fixture.worktree("outer");
+        let inner = outer.join("target/inner");
+        run(
+            &fixture.repo,
+            &["worktree", "add", "-q", "-b", "i", inner.to_str().unwrap()],
+        );
+        assert_eq!(review_now(&outer, None), Review::default());
+        fs::write(inner.join("new.rs"), b"new").unwrap();
+        for folder in [outer.clone(), outer.join("target")] {
+            let blocker = review_now(&folder, None).blocker.unwrap();
+            assert!(
+                blocker.ends_with("inner: 1 file is not committed"),
+                "{blocker}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_repository_blocks() {
+        let fixture = Fixture::new("bare");
+        let task = fixture.root.join("code/task");
+        fs::create_dir_all(&task).unwrap();
+        run(&task, &["init", "-q", "--bare", "store.git"]);
+        assert_eq!(review_now(&task, None), Review::default());
+        let origin = fixture.root.join("origin.git");
+        run(
+            &task,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                origin.to_str().unwrap(),
+                "copy.git",
+            ],
+        );
+        let blocker = review_now(&task, None).blocker.unwrap();
+        assert!(blocker.starts_with("copy.git: a bare"), "{blocker}");
+    }
+
+    #[test]
+    fn a_commit_that_only_a_tag_holds_blocks() {
+        let fixture = Fixture::new("tagged");
+        run(&fixture.repo, &["checkout", "-q", "--detach"]);
+        commit(&fixture.repo, "tagged");
+        run(&fixture.repo, &["tag", "-a", "-m", "x", "keep"]);
+        run(&fixture.repo, &["checkout", "-q", "main"]);
+        assert_eq!(
+            review_clone(&fixture.repo, None).blocker.as_deref(),
+            Some("keep has commits that are not pushed")
+        );
+        run(
+            &fixture.repo,
+            &["push", "-q", "origin", "keep^{}:refs/heads/kept"],
+        );
+        run(&fixture.repo, &["fetch", "-q", "origin"]);
+        assert_eq!(review_clone(&fixture.repo, None).blocker, None);
     }
 
     #[test]

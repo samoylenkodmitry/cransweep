@@ -100,6 +100,7 @@ fn make_fixture() -> Fixture {
         fs::create_dir_all(project.join("target/debug")).unwrap();
         fs::write(project.join("Cargo.toml"), b"[package]\nname = \"x\"\n").unwrap();
         // A build folder of a project outside git has no tick.
+        fs::write(project.join(".gitignore"), b"target\n").unwrap();
         git(project, &["init", "-q"]);
     }
     for file in 0..SMALL_FILES {

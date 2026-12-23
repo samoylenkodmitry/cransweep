@@ -35,65 +35,110 @@ pub fn tilde(path: &Path) -> String {
 // `cargo metadata`. A change of them does not put a folder in use.
 const NOT_A_CHANGE: [&str; 1] = [".rustc_info.json"];
 
-/// The bytes the files under `path` take on disk and the newest change
-/// among them. Hard links count once. The walk stays on the volume of
-/// `path` and does not follow symbolic links. APFS clones count in full,
-/// as the file system does not say which blocks two clones share.
+/// What one walk of a folder finds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Size {
+    /// The bytes the files take on disk.
+    pub bytes: u64,
+    /// The newest change among them.
+    pub newest: Option<SystemTime>,
+    /// The folders with a `.git` entry and the bare repositories, the
+    /// folder itself included.
+    pub repositories: Vec<PathBuf>,
+    /// A folder where another disk is mounted. Its files do not count.
+    pub mount: Option<PathBuf>,
+}
+
+impl Size {
+    pub fn add(&mut self, other: Size) {
+        self.bytes += other.bytes;
+        self.newest = self.newest.max(other.newest);
+        self.repositories.extend(other.repositories);
+        self.mount = self.mount.take().or(other.mount);
+    }
+}
+
+/// Measures the files under `path`. Hard links count once. The walk stays on
+/// the volume of `path` and does not follow symbolic links. APFS clones count
+/// in full, as the file system does not say which blocks two clones share.
 pub fn measure(path: &Path) -> Size {
     measure_with(path, &|_| None)
 }
-
-/// The bytes on disk and the newest change.
-pub type Size = (u64, Option<SystemTime>);
 
 /// `measure` that asks `known` for the size of each folder below `path`
 /// before it walks into the folder.
 pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size {
     let Ok(root) = fs::symlink_metadata(path) else {
-        return (0, None);
+        return Size::default();
     };
     let device = root.dev();
     let mut seen = HashSet::new();
-    let mut total = root.blocks() * 512;
-    let mut newest = root.modified().ok();
+    let mut size = Size {
+        bytes: root.blocks() * 512,
+        newest: root.modified().ok(),
+        ..Size::default()
+    };
     if !root.is_dir() {
-        return (total, newest);
+        return size;
     }
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    if is_mount(path, &root) {
+        size.mount = Some(path.to_path_buf());
+    }
+    let mut stack = vec![(path.to_path_buf(), false)];
+    while let Some((dir, in_git)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
+        // A bare repository has these three entries.
+        let mut bare = 0;
+        let mut has_git = false;
         for entry in entries.flatten() {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
+            let entry_name = entry.file_name();
             if meta.dev() != device {
+                size.mount.get_or_insert_with(|| entry.path());
                 continue;
+            }
+            has_git |= entry_name == ".git";
+            if entry_name == "HEAD" || entry_name == "objects" || entry_name == "refs" {
+                bare += 1;
             }
             if !meta.is_dir() && meta.nlink() > 1 && !seen.insert(meta.ino()) {
                 continue;
             }
             if meta.is_dir()
-                && let Some((bytes, changed)) = known(&entry.path())
+                && !in_git
+                && let Some(part) = known(&entry.path())
             {
-                total += bytes;
-                newest = newest.max(changed);
+                size.add(part);
                 continue;
             }
-            total += meta.blocks() * 512;
+            size.bytes += meta.blocks() * 512;
             if let Ok(modified) = meta.modified()
-                && newest.is_none_or(|known| modified > known)
-                && !NOT_A_CHANGE.iter().any(|name| entry.file_name() == *name)
+                && size.newest.is_none_or(|known| modified > known)
+                && !NOT_A_CHANGE.iter().any(|name| entry_name == *name)
             {
-                newest = Some(modified);
+                size.newest = Some(modified);
             }
             if meta.is_dir() {
-                stack.push(entry.path());
+                stack.push((entry.path(), in_git || entry_name == ".git"));
             }
         }
+        if !in_git && (has_git || bare == 3) {
+            size.repositories.push(dir);
+        }
     }
-    (total, newest)
+    size.repositories.sort();
+    size
+}
+
+/// Whether another disk is mounted at the folder `path` with `meta`.
+pub fn is_mount(path: &Path, meta: &fs::Metadata) -> bool {
+    path.parent()
+        .and_then(|parent| fs::metadata(parent).ok())
+        .is_some_and(|parent| parent.dev() != meta.dev())
 }
 
 /// The subfolders of `dir`, sorted by name.
@@ -344,11 +389,22 @@ mod tests {
         for path in [dir.join("debug/app"), dir.join("debug"), dir.clone()] {
             fs::File::open(&path).unwrap().set_modified(old).unwrap();
         }
-        let (bytes, newest) = measure(&dir);
-        assert_eq!(newest, Some(old));
+        fs::create_dir_all(dir.join("debug/tree")).unwrap();
+        fs::write(dir.join("debug/tree/.git"), b"gitdir: x").unwrap();
+        for path in [
+            dir.join("debug/tree"),
+            dir.join("debug/tree/.git"),
+            dir.join("debug"),
+        ] {
+            fs::File::open(&path).unwrap().set_modified(old).unwrap();
+        }
+        let size = measure(&dir);
+        assert_eq!(size.newest, Some(old));
+        assert_eq!(size.repositories, vec![dir.join("debug/tree")]);
+        assert_eq!(size.mount, None);
         let debug = dir.join("debug");
         let known = |path: &Path| (path == debug).then(|| measure(path));
-        assert_eq!(measure_with(&dir, &known), (bytes, newest));
+        assert_eq!(measure_with(&dir, &known), size);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

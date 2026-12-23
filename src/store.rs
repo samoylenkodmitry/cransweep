@@ -10,9 +10,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use coroflow::{MutableStateFlow, StateFlow};
 
+use crate::checkout;
 use crate::fsutil::{self, Disk};
 use crate::history::History;
-use crate::model::Item;
+use crate::model::{Action, Item};
 use crate::nuke::{self, Progress};
 use crate::rules::{self, Env, Rule};
 
@@ -501,44 +502,59 @@ impl Default for Store {
 
 /// Finds and measures the items of `rule`, the largest first.
 pub fn scan_rule(rule: &Rule, env: &Env) -> Vec<Item> {
-    let mut items = (rule.find)(env);
-    measure_all(&mut items, env);
-    for item in &mut items {
-        // A change after the start of the scan is newer than `env.now`.
-        if let (Some(fresh), Some(newest)) = (rule.fresh_for, item.newest)
-            && fsutil::younger(env.now, newest, fresh)
-        {
-            let busy = format!("changed {}", fsutil::ago(env.now, newest));
-            item.busy.get_or_insert(busy);
-        }
-    }
+    let found = (rule.find)(env);
+    let mut items = fsutil::parallel(&found, |item| check(rule, env, item.clone()));
     items.retain(|item| item.bytes >= rule.min_bytes);
     items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.label.cmp(&b.label)));
     items
 }
 
-// Measures every item that names paths, on a few threads.
-fn measure_all(items: &mut [Item], env: &Env) {
-    let sizes = fsutil::parallel(items, |item| {
-        item.paths
-            .iter()
-            .map(|path| env.measure(path))
-            .fold((0, None), |(bytes, newest), (size, changed)| {
-                (bytes + size, newest.max(changed))
-            })
-    });
-    for (item, (bytes, newest)) in items.iter_mut().zip(sizes) {
-        if !item.paths.is_empty() {
-            item.bytes = bytes;
-            item.newest = newest;
-        }
+// Measures `item` and says why it stays, when it does.
+fn check(rule: &Rule, env: &Env, mut item: Item) -> Item {
+    if item.paths.is_empty() {
+        return item;
     }
+    let mut size = fsutil::Size::default();
+    for path in &item.paths {
+        size.add(env.measure(path));
+    }
+    item.bytes = size.bytes;
+    item.newest = size.newest;
+    if let Some(mount) = size.mount {
+        let mount = fsutil::tilde(&mount);
+        item = item.busy(Some(format!("another disk is mounted at {mount}")));
+    }
+    // A change after the start of the scan is newer than `env.now`.
+    if let (Some(fresh), Some(newest)) = (rule.fresh_for, item.newest)
+        && fsutil::younger(env.now, newest, fresh)
+    {
+        item = item.busy(Some(format!("changed {}", fsutil::ago(env.now, newest))));
+    }
+    if !rule.asks_git || item.busy.is_some() || item.bytes < rule.min_bytes {
+        return item;
+    }
+    let kept = match &item.action {
+        Action::RemoveClone { kept, .. } => Some(kept.clone()),
+        _ => None,
+    };
+    for path in item.paths.clone() {
+        let review = checkout::review(&path, &size.repositories, kept.as_deref());
+        if let Some(files) = review.note() {
+            item.note = Some(match item.note.take() {
+                Some(note) => format!("{note} {files}"),
+                None => files,
+            });
+            item.optional = true;
+        }
+        item = item.busy(review.blocker);
+    }
+    item
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Action, Category};
+    use crate::model::Category;
     use std::path::Path;
 
     fn state(items: Vec<Item>) -> AppState {
@@ -584,6 +600,7 @@ mod tests {
             about: "",
             fresh_for: Some(Duration::from_secs(60)),
             min_bytes: 0,
+            asks_git: false,
             find,
         };
         let mut env = Env::read();
