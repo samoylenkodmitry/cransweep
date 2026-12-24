@@ -12,19 +12,20 @@ Each kind of trash has a rule in `src/rules.rs`:
 | Old git worktrees | the other folders that `git worktree add` made. A worktree has a tick when the main branch has its commits or the server deleted its branch after a push. | it changed in the last 8 hours, a process uses it or git has no copy of its work |
 | Duplicate clones | clones of a repository that has another clone. The clone with the most worktrees stays, then the one that was used last. The others have no tick. | it changed in the last day, a process or another clone uses it or git has no copy of its work |
 | Agent scratch folders | the session folders of Claude Code in `/private/tmp/claude-<user id>` | it changed in the last day, a process uses it or a checkout in it has work without a copy |
-| CI caches | `~/ci-cache/*/*` and `~/actions-runner/*/_work` | a `Runner.Worker` process runs |
-| Browser code-sign copies | the copies of Chrome, Brave, Teams and Edge that macOS makes under `/var/folders/.../X` | the copy is newer than the running app |
+| Old temporary files | the files and folders of yours in the temporary folder of your user and in `/private/tmp`, without the session folders of Claude Code. Entries of 50 MB or more and entries with a checkout have a row each. | it changed in the last day, a process uses it, it holds a socket or a checkout in it has work without a copy |
+| CI caches | `~/ci-cache/*/*` and `~/actions-runner/*/_work` | a job runs. A workspace waits for the `Runner.Worker` process of its own runner only. |
+| Browser code-sign copies | the copies of Chrome, Brave, Teams and Edge that macOS makes under `/var/folders/.../X` | the copy was made in the first 10 minutes of an app that still runs |
 | App caches | the folders of `~/Library/Caches`, larger than 100 MB, without `com.apple.*` | its app runs, or it changed in the last 10 minutes |
 | Metal archive folders | the `gpuarchiver-*` folders that macOS makes under `/var/folders/.../C/com.apple.gpuarchiver`, one for each Metal binary archive of a process | it changed in the last day |
-| Package manager caches | the caches of uv, npm, bun, Homebrew, the GitHub CLI and the Dart analyzer | the tool runs |
-| Cargo downloads | `~/.cargo/git/checkouts`, `~/.cargo/registry/src` and `cache` | Cargo or rustc runs |
+| Package manager caches | the caches of uv, npm, bun, Homebrew, the GitHub CLI, the Dart analyzer, NuGet, LLDB and the Espressif tools. The packages of NuGet, Dart and Go and the spec repository of CocoaPods have no tick, as projects link to them or their download is long. The size of the spec repository is an estimate from its git index, as it has over a million files. | the tool runs |
+| Cargo downloads | `~/.cargo/git/checkouts`, `~/.cargo/registry/src` and `cache`. The database of Cargo tells when a build last used each entry. | Cargo or rustc runs. An entry that no build used in the last 3 days waits only while the `Cargo.lock` of a running build names it. |
 | Gradle caches | Gradle versions other than the two newest, the build cache, daemon logs and temporary files. The downloaded dependencies have no tick. | Gradle runs |
 | Old Rust toolchains | toolchains that no `rust-toolchain` file in the projects pins | a process of the toolchain runs |
 | Old IDE versions | settings, plugins and logs of Android Studio and JetBrains versions that have a newer version and no installed app. They have no tick. | it changed in the last 7 days |
-| Xcode leftovers | DerivedData, compiled Clang modules, simulator runtimes without a simulator, data of deleted simulators, old device support | Xcode runs |
+| Xcode leftovers | DerivedData, compiled Clang modules, simulator runtimes without a simulator, data of deleted simulators, old device support. When macOS cannot list the simulators, all runtimes show without a tick. | Xcode runs |
 | Android SDK extras | NDKs and build tools older than the two newest, system images that no emulator uses | an emulator runs |
 
-Items in use show a warning with the reason and are never deleted. An item without a tick is free to go, but its delete costs more than a new build or download, so you pick it. A delete asks first and does not use the Trash. Deletes only reach paths at least two levels below the home folder, four levels below `/private/var/folders` or the session folders of Claude Code.
+Items in use show a warning with the reason and are never deleted. An item without a tick is free to go, but its delete costs more than a new build or download, so you pick it. A delete asks first and does not use the Trash. Deletes only reach paths at least two levels below the home folder, four levels below `/private/var/folders`, the session folders of Claude Code or the entries of `/private/tmp`.
 
 A checkout stays when it has one of these:
 
@@ -41,9 +42,9 @@ The branch of a deleted worktree stays in its repository. Git ignores some files
 
 Cransweep has no rule for data that can have no copy: chats and files of agents in `~/.claude/projects`, `~/.codex/sessions` and `~/.gemini`, and output folders that git ignores and no known build tool makes.
 
-Scans and deletes wait in one queue and run one after another. A card whose delete waits says so. A bar at the top of the window shows the step that runs: the check that the items are still free, the delete with the item, the bytes freed and the files removed, then the scan of what is left. A delete goes on past an entry that it can't remove. It gives a folder of the item write permission and unlocks a locked file when the system refuses the first try. After the delete, the card lists the items that stayed in use and the entries that failed.
+Scans and deletes wait in one queue and run one after another. A card whose delete waits says so. A bar at the bottom of the window shows the step that runs: the check that the items are still free, the delete with the item, the bytes freed and the files removed, then the scan of what is left. A delete goes on past an entry that it can't remove. It gives a folder of the item write permission and unlocks a locked file when the system refuses the first try. After the delete, the card lists the items that stayed in use and the entries that failed.
 
-Cransweep keeps the size of each rule at each scan in `~/Library/Application Support/Cransweep/history.json`. A card shows those sizes as bars and, after a delete, how much came back since then.
+Cransweep keeps the size of each rule at each scan in `~/Library/Application Support/Cransweep/history.json`. A card shows those sizes as bars and, after a delete, how much came back since then. The bytes freed are those that the disk got back: a file with a second name counts nothing, and a clone counts only the blocks that no other file shares. The folder around a deleted one keeps its date, so a worktree does not look new after the delete of its build folder.
 
 ## Download
 

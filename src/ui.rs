@@ -2,6 +2,7 @@
 //! rule. A card lists its items with a tick box each, shows its size over
 //! the last scans and deletes the ticked items after a confirmation.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -82,23 +83,7 @@ fn Screen() {
                 Modifier::empty().fill_max_size(),
                 ColumnSpec::default(),
                 move || {
-                    // The status stays at the top while the cards scroll.
-                    let busy = state.running.is_some()
-                        || !state.waiting.is_empty()
-                        || state.scan_waits
-                        || state.message.is_some();
-                    if busy {
-                        Box(
-                            Modifier::empty()
-                                .fill_max_width()
-                                .padding_each(28.0, 16.0, 28.0, 0.0),
-                            BoxSpec::default(),
-                            {
-                                let state = Rc::clone(&state);
-                                move || StatusBar(store, Rc::clone(&state))
-                            },
-                        );
-                    }
+                    let status = Rc::clone(&state);
                     let state = Rc::clone(&state);
                     Column(
                         Modifier::empty()
@@ -137,11 +122,27 @@ fn Screen() {
                             );
                         },
                     );
+                    // The status comes and goes below the cards, so they stay
+                    // where they are.
+                    let busy = status.running.is_some()
+                        || !status.waiting.is_empty()
+                        || status.scan_waits
+                        || status.message.is_some();
+                    if busy {
+                        Box(
+                            Modifier::empty()
+                                .fill_max_width()
+                                .padding_each(28.0, 8.0, 28.0, 16.0),
+                            BoxSpec::default(),
+                            {
+                                let status = Rc::clone(&status);
+                                move || StatusBar(store, Rc::clone(&status))
+                            },
+                        );
+                    }
                 },
             );
-            if let Some(rule_id) = confirm.get() {
-                ConfirmNuke(store, rule_id, Rc::clone(&dialog_state), confirm);
-            }
+            ConfirmNuke(store, Rc::clone(&dialog_state), confirm);
         },
     );
 }
@@ -156,7 +157,7 @@ fn running_text(running: &Running) -> (String, String, f32) {
     let title = title_of(running.rule);
     let progress = &running.progress;
     let share = if progress.total > 0 {
-        progress.freed as f32 / progress.total as f32
+        (progress.passed as f32 / progress.total as f32).min(1.0)
     } else {
         0.0
     };
@@ -180,10 +181,9 @@ fn running_text(running: &Running) -> (String, String, f32) {
                 progress.items
             ),
             format!(
-                "{}. {} of {} freed, {} files and folders removed.",
+                "{}. {} freed, {} files and folders removed.",
                 progress.label,
                 bytes(progress.freed),
-                bytes(progress.total),
                 progress.entries
             ),
             share,
@@ -1094,24 +1094,23 @@ fn Sparkline(samples: Vec<u64>, color: Color) {
 #[composable]
 fn ConfirmNuke(
     store: Handle<Arc<Store>>,
-    rule_id: &'static str,
     state: Rc<AppState>,
     confirm: MutableState<Option<&'static str>>,
 ) {
-    let Some(rule) = rules::rule(rule_id) else {
-        return;
-    };
-    let count = state.chosen(rule_id).len();
-    let size = bytes(state.chosen_bytes(rule_id));
-    let title = format!("Delete {} from {}?", items_text(count), rule.title);
-    let text = format!(
-        "This deletes {size} for good, without the Trash. {}",
-        rule.about
-    );
+    // The dialog fades out with the question that it asked, though the
+    // delete changes the numbers already.
+    let asked = remember(|| RefCell::new(Question::default())).with(|asked| {
+        if let Some(rule) = confirm.get().and_then(rules::rule) {
+            *asked.borrow_mut() = Question::new(rule, &state);
+        }
+        asked.borrow().clone()
+    });
+    let rule_id = asked.rule;
     LiquidAlertDialog(
+        confirm.get().is_some(),
         move || confirm.set(None),
-        &title,
-        &text,
+        &asked.title,
+        &asked.text,
         move |scope| {
             scope.action("Cancel", LiquidAlertRole::Cancel, || {});
             scope.action("Delete", LiquidAlertRole::Destructive, move || {
@@ -1119,4 +1118,26 @@ fn ConfirmNuke(
             });
         },
     );
+}
+
+#[derive(Clone, Default)]
+struct Question {
+    rule: &'static str,
+    title: String,
+    text: String,
+}
+
+impl Question {
+    fn new(rule: &'static Rule, state: &AppState) -> Self {
+        let count = state.chosen(rule.id).len();
+        let size = bytes(state.chosen_bytes(rule.id));
+        Self {
+            rule: rule.id,
+            title: format!("Delete {} from {}?", items_text(count), rule.title),
+            text: format!(
+                "This deletes {size} for good, without the Trash. {}",
+                rule.about
+            ),
+        }
+    }
 }

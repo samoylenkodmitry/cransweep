@@ -1,7 +1,7 @@
 //! The rules. Each rule knows one kind of trash: where it lives, when it is
 //! in use and how it is deleted.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -98,12 +98,68 @@ impl Env {
             .map(|process| format!("{} uses it", process.program()))
     }
 
-    fn first_start(&self, needle: &str) -> Option<SystemTime> {
+    // The entries of `root` that a process works in or names, or that are in
+    // `open`, the list of open files, each with the program. One pass over
+    // both lists serves thousands of entries.
+    fn used_entries(&self, open: &str, root: &Path) -> HashMap<String, String> {
+        let root = root.to_string_lossy();
+        // macOS reaches its temporary folders by two paths.
+        let short = root.strip_prefix("/private").unwrap_or(&root);
+        let marker = format!("{}/", short.trim_end_matches('/'));
+        let mut used = HashMap::new();
+        let mut note = |entry: &str, program: &str| {
+            if !entry.is_empty() && !used.contains_key(entry) {
+                used.insert(entry.to_owned(), program.to_owned());
+            }
+        };
+        for process in &self.processes {
+            let folder = process.folder.as_ref().map(|dir| dir.to_string_lossy());
+            if let Some((_, rest)) = folder.as_deref().and_then(|dir| dir.split_once(&marker)) {
+                note(
+                    rest.split('/').next().unwrap_or_default(),
+                    process.program(),
+                );
+            }
+            for (at, _) in process.command.match_indices(&marker) {
+                let rest = &process.command[at + marker.len()..];
+                let end = ['/', ' ', '"', '\'', ':', ','];
+                note(
+                    rest.split(end).next().unwrap_or_default(),
+                    process.program(),
+                );
+            }
+        }
+        let mut program = "";
+        for line in open.lines() {
+            if let Some(name) = line.strip_prefix('c') {
+                program = name;
+            } else if let Some((_, rest)) = line
+                .strip_prefix('n')
+                .and_then(|path| path.split_once(&marker))
+            {
+                note(rest.split('/').next().unwrap_or_default(), program);
+            }
+        }
+        used
+    }
+
+    // Whether the runner in the folder `runner` works on a job.
+    fn used_by_job(&self, runner: &Path) -> bool {
+        self.processes.is_empty()
+            || self.processes.iter().any(|process| {
+                process.command.contains("Runner.Worker")
+                    && process
+                        .command
+                        .contains(&format!("{}/", runner.to_string_lossy()))
+            })
+    }
+
+    fn starts(&self, needle: &str) -> Vec<SystemTime> {
         self.processes
             .iter()
             .filter(|process| process.command.contains(needle))
             .map(|process| process.started)
-            .min()
+            .collect()
     }
 }
 
@@ -201,12 +257,26 @@ pub const RULES: &[Rule] = &[
         find: agent_scratch,
     },
     Rule {
+        id: "temp-files",
+        title: "Old temporary files",
+        category: Category::Caches,
+        icon: icons::ARCHIVE,
+        about: "Files that apps, tests and scripts left in the temporary folders of macOS. \
+                macOS deletes them itself three days after their last use. What changed in \
+                the last day stays, also a checkout with work that is not saved.",
+        fresh_for: Some(Duration::from_secs(24 * 3_600)),
+        min_bytes: MB,
+        asks_git: true,
+        find: temp_files,
+    },
+    Rule {
         id: "ci",
         title: "CI caches",
         category: Category::Ci,
         icon: icons::SERVER,
         about: "Build caches and runner workspaces of the self-hosted GitHub runners. \
-                The next job clones and builds again. They wait while a job runs.",
+                The next job clones and builds again. A workspace waits while its runner \
+                works, a cache while any runner does.",
         fresh_for: None,
         min_bytes: MB,
         asks_git: false,
@@ -254,8 +324,9 @@ pub const RULES: &[Rule] = &[
         title: "Package manager caches",
         category: Category::Caches,
         icon: icons::PACKAGE,
-        about: "Files that uv, npm, bun, Homebrew, the GitHub CLI and the Dart analyzer \
-                keep. The tools download or compute them again.",
+        about: "Files that package managers and developer tools keep, such as npm, uv, \
+                Homebrew, NuGet, CocoaPods and LLDB. The tools download or compute them \
+                again. Packages that projects link to have no tick.",
         fresh_for: Some(Duration::from_secs(10 * 60)),
         min_bytes: 50 * MB,
         asks_git: false,
@@ -267,7 +338,8 @@ pub const RULES: &[Rule] = &[
         category: Category::Toolchains,
         icon: icons::CRATE,
         about: "Git checkouts and crate sources that Cargo unpacked. The next build fetches \
-                the ones it needs. They wait while Cargo runs.",
+                the ones it needs. Those that no build used for three days can go at any \
+                time. The others wait while Cargo runs.",
         fresh_for: None,
         min_bytes: MB,
         asks_git: false,
@@ -316,7 +388,8 @@ pub const RULES: &[Rule] = &[
         icon: icons::PHONE,
         about: "DerivedData, compiled Clang modules, simulator runtimes with no simulator, \
                 data of deleted simulators and old device support files. Xcode makes or \
-                downloads them again.",
+                downloads them again. A runtime has no tick when macOS can't list the \
+                simulators.",
         fresh_for: Some(Duration::from_secs(20 * 60)),
         min_bytes: MB,
         asks_git: false,
@@ -852,6 +925,115 @@ fn scratch_folders(env: &Env, root: &Path) -> Vec<Item> {
     })
 }
 
+// ---- Temporary files -----------------------------------------------------
+
+const TEMP_KEEPS: Duration = Duration::from_secs(24 * 3_600);
+// An entry this large gets a row of its own.
+const LARGE_TEMP: u64 = 50 * MB;
+
+fn temp_files(env: &Env) -> Vec<Item> {
+    // An app can hold a file open for days. The names of its open files start
+    // with "n", and the name of the program before them with "c". `lsof` fails
+    // for the processes of other users and still tells the rest.
+    let open = std::process::Command::new("lsof")
+        .args(["-w", "-n", "-P", "-F", "cn"])
+        .output()
+        .map(|result| String::from_utf8_lossy(&result.stdout).into_owned())
+        .unwrap_or_default();
+    // Without both lists nothing is known to be free.
+    if open.is_empty() || env.processes.is_empty() {
+        return Vec::new();
+    }
+    let own = output("getconf", &["DARWIN_USER_TEMP_DIR"]).map(|path| {
+        let path = PathBuf::from(path.trim());
+        path.canonicalize().unwrap_or(path)
+    });
+    let mut found = Vec::new();
+    if let Some(own) = own {
+        found.extend(old_temp_entries(env, &open, &own, "temporary folder"));
+    }
+    let shared = Path::new(fsutil::SHARED_TEMP);
+    found.extend(old_temp_entries(
+        env,
+        &open,
+        shared,
+        "shared temporary folder",
+    ));
+    found
+}
+
+// The entries of the temporary folder `root` that nothing changed or used in
+// the last day: large ones and those with a checkout one by one, the rest in
+// one item.
+fn old_temp_entries(env: &Env, open: &str, root: &Path, title: &str) -> Vec<Item> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(home) = fs::metadata(&env.home) else {
+        return Vec::new();
+    };
+    let agents = fsutil::claude_scratch();
+    let entries: Vec<PathBuf> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            // A folder is at least as new as its own date.
+            entry.metadata().is_ok_and(|meta| {
+                meta.uid() == home.uid()
+                    && (meta.is_dir() || meta.is_file())
+                    && meta
+                        .modified()
+                        .is_ok_and(|time| !fsutil::younger(env.now, time, TEMP_KEEPS))
+            })
+        })
+        .map(|entry| entry.path())
+        .filter(|path| *path != agents)
+        .collect();
+    let used = env.used_entries(open, root);
+    let sizes = fsutil::parallel(&entries, |entry| fsutil::measure(entry));
+    let mut found = Vec::new();
+    let mut small = Vec::new();
+    for (entry, size) in entries.into_iter().zip(sizes) {
+        let old = size
+            .newest
+            .is_some_and(|newest| !fsutil::younger(env.now, newest, TEMP_KEEPS));
+        // An app that still runs can hold a socket for days.
+        if !old || size.socket || nuke::guard(&entry).is_err() {
+            continue;
+        }
+        let user = used.get(&name(&entry));
+        if size.bytes < LARGE_TEMP && size.repositories.is_empty() {
+            if user.is_none() && size.bytes > 0 {
+                small.push(entry);
+            }
+            continue;
+        }
+        found.push(
+            Item::new(
+                "temp-files",
+                &entry.to_string_lossy(),
+                name(&entry),
+                Action::RemoveWorktree {
+                    path: entry.clone(),
+                },
+            )
+            .busy(user.map(|program| format!("{program} uses it"))),
+        );
+    }
+    if !small.is_empty() {
+        let label = format!("{} smaller entries of the {title}", small.len());
+        found.push(
+            Item::new(
+                "temp-files",
+                &root.to_string_lossy(),
+                label,
+                Action::Remove(small),
+            )
+            .with_detail(tilde(root)),
+        );
+    }
+    found
+}
+
 // ---- CI ------------------------------------------------------------------
 
 fn ci(env: &Env) -> Vec<Item> {
@@ -883,7 +1065,12 @@ fn ci(env: &Env) -> Vec<Item> {
                     format!("{}  runner workspace", name(&runner)),
                     Action::Remove(vec![work.clone()]),
                 )
-                .busy(job.clone()),
+                // The program of a job runs from the folder of its runner.
+                .busy(
+                    env.used_by_job(&runner)
+                        .then(|| "its runner works".to_owned()),
+                )
+                .busy(env.used_by(&work)),
             );
         }
     }
@@ -918,8 +1105,24 @@ const CLONED_APPS: &[(&str, &str, &str)] = &[
 ];
 
 const UNKNOWN_APP_KEEPS: Duration = Duration::from_secs(24 * 3_600);
+// An app makes its copy as it starts. A busy Mac can take minutes for that.
+const COPY_TAKES: Duration = Duration::from_secs(10 * 60);
+
+// Whether one of the processes that started at `starts` uses a copy that was
+// `made` then. The date of a copy can be a moment before its process, as `ps`
+// tells the start in full seconds.
+fn copy_in_use(starts: &[SystemTime], made: SystemTime) -> bool {
+    starts.iter().any(|start| {
+        let earliest = *start - Duration::from_secs(2);
+        made >= earliest && made <= *start + COPY_TAKES
+    })
+}
 
 fn browser_clones(env: &Env) -> Vec<Item> {
+    // Without a list of processes no copy is known to be free.
+    if env.processes.is_empty() {
+        return Vec::new();
+    }
     let Some(temp) = output("getconf", &["DARWIN_USER_TEMP_DIR"]) else {
         return Vec::new();
     };
@@ -934,22 +1137,19 @@ fn browser_clones(env: &Env) -> Vec<Item> {
         };
         let known = CLONED_APPS.iter().find(|(id, _, _)| *id == bundle);
         let app = known.map_or(bundle, |(_, app, _)| app);
-        // A copy made after the running app started can be the one it uses.
-        let running_since = known.and_then(|(_, _, needle)| env.first_start(needle));
+        let starts = known.map(|(_, _, needle)| env.starts(needle));
         let mut stale = Vec::new();
         let mut kept = 0usize;
         for copy in subdirs(&folder) {
             let made = fs::symlink_metadata(&copy)
                 .and_then(|meta| meta.modified())
                 .ok();
-            let in_use = match (known, running_since, made) {
-                (_, Some(start), Some(made)) => made >= start,
-                (_, Some(_), None) => true,
-                (Some(_), None, _) => false,
+            let in_use = match (&starts, made) {
+                (_, None) => true,
+                (Some(starts), Some(made)) => copy_in_use(starts, made),
                 // An app Cransweep does not know: its process can't be
                 // told, so copies of the last day stay.
-                (None, None, Some(made)) => fsutil::younger(env.now, made, UNKNOWN_APP_KEEPS),
-                (None, None, None) => true,
+                (None, Some(made)) => fsutil::younger(env.now, made, UNKNOWN_APP_KEEPS),
             };
             if in_use {
                 kept += 1;
@@ -964,19 +1164,36 @@ fn browser_clones(env: &Env) -> Vec<Item> {
         let mut item = Item::new(
             "browser-clones",
             bundle,
-            format!("{app}  {} copies", stale.len()),
+            format!(
+                "{app}  {} {}",
+                stale.len(),
+                if stale.len() == 1 { "copy" } else { "copies" }
+            ),
             Action::Remove(stale),
         )
         .with_detail(tilde(&folder))
-        .with_note(format!(
-            "The copies come from {versions} app versions. APFS shares their blocks with \
-             each other, so the size is an estimate. {kept} newer copies stay while the app runs."
-        ));
+        .with_note(clone_note(versions, kept));
         item.paths = Vec::new();
         item.bytes = estimate;
         found.push(item);
     }
     found
+}
+
+fn clone_note(versions: usize, kept: usize) -> String {
+    let versions = match versions {
+        1 => "one app version".to_owned(),
+        many => format!("{many} app versions"),
+    };
+    let kept = match kept {
+        0 => "",
+        1 => " One copy stays, as the running app uses it.",
+        _ => " The copies of the running apps stay.",
+    };
+    format!(
+        "The copies come from {versions}. APFS shares their blocks with each other, so the \
+         size is an estimate.{kept}"
+    )
 }
 
 // What deleting `copies` frees, about: one copy's size for each app version
@@ -1152,6 +1369,40 @@ fn app_name(needle: &str) -> &str {
 
 // ---- Package manager caches ----------------------------------------------
 
+const LINKED_PACKAGES: Option<&str> = Some(
+    "Projects link to these packages. Each one needs an install by its package manager afterwards.",
+);
+// A label, the folder below home, the program that uses it and what a delete
+// costs when it costs more than a download.
+const PACKAGE_FOLDERS: &[(&str, &str, &str, Option<&str>)] = &[
+    (
+        "NuGet downloads",
+        ".local/share/NuGet/http-cache",
+        "dotnet",
+        None,
+    ),
+    (
+        "NuGet packages",
+        ".nuget/packages",
+        "dotnet",
+        LINKED_PACKAGES,
+    ),
+    (
+        "Dart and Flutter packages",
+        ".pub-cache/hosted",
+        "dart",
+        LINKED_PACKAGES,
+    ),
+    ("Go modules", "go/pkg/mod", "go", LINKED_PACKAGES),
+    ("LLDB module cache", ".lldb/module_cache", "lldb", None),
+    (
+        "Espressif tool archives",
+        ".espressif/dist",
+        "idf_tools.py",
+        None,
+    ),
+];
+
 fn package_caches(env: &Env) -> Vec<Item> {
     let mut found = Vec::new();
     let tools: [(&str, &str, &str, Option<Vec<&str>>); 6] = [
@@ -1191,26 +1442,225 @@ fn package_caches(env: &Env) -> Vec<Item> {
                 .busy(busy),
         );
     }
+    for (label, relative, program, note) in PACKAGE_FOLDERS {
+        let path = env.path(relative);
+        if !path.is_dir() {
+            continue;
+        }
+        let busy = env
+            .runs_program(program)
+            .then(|| format!("{program} is running"));
+        let item = Item::new(
+            "package-caches",
+            relative,
+            *label,
+            Action::Remove(vec![path.clone()]),
+        )
+        .busy(busy)
+        .busy(env.used_by(&path));
+        found.push(match note {
+            Some(note) => item.optional(true).with_note(*note),
+            None => item,
+        });
+    }
+    found.extend(cocoapods_specs(env));
     found
+}
+
+// The spec repository has over a million files. A walk through them takes a
+// minute, so the size is an estimate from the number of files in the git index.
+fn cocoapods_specs(env: &Env) -> Option<Item> {
+    // A spec is smaller than a block.
+    const BLOCK: u64 = 4_096;
+    let path = env.path(".cocoapods/repos/cocoapods");
+    let history = path.join(".git");
+    let files = tracked_files(&history.join("index"))?;
+    let busy = env
+        .runs_program("pod")
+        .then(|| "pod is running".to_owned())
+        .or_else(|| env.used_by(&path));
+    let mut item = Item::new(
+        "package-caches",
+        "cocoapods-specs",
+        "CocoaPods spec repository",
+        Action::Remove(vec![path.clone()]),
+    )
+    .busy(busy)
+    .optional(true)
+    .with_detail(tilde(&path))
+    .with_note(
+        "CocoaPods 1.8 and newer read the specs from a server. A Podfile that names the GitHub \
+         repository of the specs clones it again. The size is an estimate.",
+    );
+    item.paths = Vec::new();
+    item.bytes = fsutil::measure(&history).bytes + u64::from(files) * BLOCK;
+    Some(item)
+}
+
+// The number of files in the git index `index`, from its header: "DIRC", the
+// version and the number, 4 bytes each.
+fn tracked_files(index: &Path) -> Option<u32> {
+    use std::io::Read;
+    let mut header = [0u8; 12];
+    fs::File::open(index).ok()?.read_exact(&mut header).ok()?;
+    let files = header[8..].try_into().ok()?;
+    (&header[..4] == b"DIRC").then(|| u32::from_be_bytes(files))
 }
 
 // ---- Cargo ---------------------------------------------------------------
 
+const CARGO_KEEPS: Duration = Duration::from_secs(3 * 24 * 3_600);
+
 fn cargo(env: &Env) -> Vec<Item> {
     let busy =
         (env.running("/cargo ") || env.running("/rustc ")).then(|| "Cargo is building".to_owned());
-    [
-        (".cargo/git/checkouts", "Git checkouts"),
-        (".cargo/registry/src", "Unpacked crate sources"),
-        (".cargo/registry/cache", "Downloaded crate archives"),
-    ]
-    .into_iter()
-    .map(|(relative, label)| (env.path(relative), label))
-    .filter(|(path, _)| path.is_dir())
-    .map(|(path, label)| {
-        Item::new("cargo", label, label, Action::Remove(vec![path])).busy(busy.clone())
-    })
-    .collect()
+    let last_use = cargo_last_use(env);
+    let locked = Locked::by_builds(env);
+    let mut found = Vec::new();
+    for (relative, label) in [
+        ("git/checkouts", "Git checkouts"),
+        ("registry/src", "Unpacked crate sources"),
+        ("registry/cache", "Downloaded crate archives"),
+    ] {
+        let root = env.path(".cargo").join(relative);
+        // The checkouts of one repository, or the crates of one registry.
+        let entries = subdirs(&root).into_iter().flat_map(|group| {
+            fs::read_dir(group)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+        });
+        // Cargo notes the use of an entry before a build reads it. It can't
+        // in a sandbox that keeps the folder of Cargo read-only, so what the
+        // builds of now lock is in use too.
+        let (old, used): (Vec<PathBuf>, Vec<PathBuf>) = entries.partition(|entry| {
+            last_use
+                .get(entry)
+                .is_some_and(|time| !fsutil::younger(env.now, *time, CARGO_KEEPS))
+                && locked.as_ref().is_some_and(|locked| !locked.names(entry))
+        });
+        for (paths, label, busy) in [
+            (old, format!("{label} that no build used for 3 days"), None),
+            (used, label.to_owned(), busy.clone()),
+        ] {
+            if !paths.is_empty() {
+                let count = paths.len();
+                found.push(
+                    Item::new("cargo", &label, label.clone(), Action::Remove(paths))
+                        .with_detail(format!("{count} in {}", tilde(&root)))
+                        .busy(busy),
+                );
+            }
+        }
+    }
+    found
+}
+
+// What the lock files of the builds that run now name.
+#[derive(Default)]
+struct Locked {
+    // `<name>-<version>` of each package.
+    packages: HashSet<String>,
+    // The commit of each git repository.
+    commits: HashSet<String>,
+}
+
+impl Locked {
+    // `None` when a build works in a folder that is not known.
+    fn by_builds(env: &Env) -> Option<Self> {
+        let builds = env.processes.iter().filter(|process| {
+            process.command.contains("/cargo ")
+                || process.command.contains("/rustc ")
+                || process.program() == "cargo"
+        });
+        let mut folders = HashSet::new();
+        for build in builds {
+            folders.insert(build.folder.clone()?);
+            let mut words = build.command.split(' ');
+            if words.any(|word| word == "--manifest-path") {
+                let folder = build.folder.as_ref()?;
+                folders.insert(folder.join(Path::new(words.next()?).parent()?));
+            }
+        }
+        // A member of a workspace has the lock file in a folder above.
+        let files: HashSet<PathBuf> = folders
+            .iter()
+            .flat_map(|folder| folder.ancestors().map(|dir| dir.join("Cargo.lock")))
+            .collect();
+        let mut locked = Self::default();
+        for text in files
+            .iter()
+            .filter_map(|file| fs::read_to_string(file).ok())
+        {
+            locked.add(&text);
+        }
+        Some(locked)
+    }
+
+    fn add(&mut self, lock_file: &str) {
+        let value = |line: &str, key: &str| {
+            let rest = line.strip_prefix(key)?.strip_prefix(" = \"")?;
+            rest.strip_suffix('"').map(str::to_owned)
+        };
+        let mut package = String::new();
+        for line in lock_file.lines() {
+            if let Some(name) = value(line, "name") {
+                package = name;
+            } else if let Some(version) = value(line, "version") {
+                self.packages.insert(format!("{package}-{version}"));
+            } else if let Some(source) = value(line, "source")
+                && let Some((_, commit)) = source.rsplit_once('#')
+            {
+                self.commits.insert(commit.to_owned());
+            }
+        }
+    }
+
+    // A checkout has the first digits of its commit as its name.
+    fn names(&self, entry: &Path) -> bool {
+        let entry = name(entry);
+        self.packages.contains(entry.trim_end_matches(".crate"))
+            || self.commits.iter().any(|commit| commit.starts_with(&entry))
+    }
+}
+
+// When a build last used each checkout, crate and archive, from the database
+// in which Cargo notes it.
+fn cargo_last_use(env: &Env) -> HashMap<PathBuf, SystemTime> {
+    const QUERY: &str = "\
+        select 'git/checkouts/' || db.name || '/' || used.name, used.timestamp \
+            from git_checkout used join git_db db on db.id = used.git_id \
+        union all \
+        select 'registry/src/' || registry.name || '/' || used.name, used.timestamp \
+            from registry_src used join registry_index registry on registry.id = used.registry_id \
+        union all \
+        select 'registry/cache/' || registry.name || '/' || used.name, used.timestamp \
+            from registry_crate used join registry_index registry on registry.id = used.registry_id";
+    let home = env.path(".cargo");
+    let database = home.join(".global-cache");
+    if !database.is_file() {
+        return HashMap::new();
+    }
+    let args = [
+        "-readonly",
+        "-separator",
+        "\t",
+        &database.to_string_lossy(),
+        QUERY,
+    ];
+    output("sqlite3", &args)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (path, seconds) = line.rsplit_once('\t')?;
+            let seconds = seconds.parse().ok()?;
+            Some((
+                home.join(path),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
+            ))
+        })
+        .collect()
 }
 
 // ---- Gradle --------------------------------------------------------------
@@ -1545,14 +1995,14 @@ fn short_id(id: &str) -> &str {
 // Runtimes no simulator uses, and simulators whose runtime is gone.
 fn simulator_items() -> Vec<Item> {
     let mut found = Vec::new();
-    let Some(devices) = output("xcrun", &["simctl", "list", "devices", "-j"])
+    // `None` when the device set is broken, for example its folder is gone.
+    // Then no one knows which runtimes have a simulator.
+    let by_runtime = output("xcrun", &["simctl", "list", "devices", "-j"])
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-    else {
-        return found;
-    };
-    let by_runtime = devices["devices"].as_object().cloned().unwrap_or_default();
+        .and_then(|devices| devices["devices"].as_object().cloned());
     let unavailable = by_runtime
-        .values()
+        .iter()
+        .flat_map(|by_runtime| by_runtime.values())
         .flat_map(|list| list.as_array().cloned().unwrap_or_default())
         .filter(|device| device["isAvailable"] == serde_json::Value::Bool(false))
         .count();
@@ -1574,10 +2024,26 @@ fn simulator_items() -> Vec<Item> {
     else {
         return found;
     };
-    for (id, runtime) in runtimes.as_object().cloned().unwrap_or_default() {
+    found.extend(runtime_items(
+        by_runtime.as_ref(),
+        &runtimes,
+        SystemTime::now(),
+    ));
+    found
+}
+
+// The runtimes without a simulator in `by_runtime`, the devices of each
+// runtime. All of them, without a tick, when the devices are not known.
+fn runtime_items(
+    by_runtime: Option<&serde_json::Map<String, serde_json::Value>>,
+    runtimes: &serde_json::Value,
+    now: SystemTime,
+) -> Vec<Item> {
+    let mut found = Vec::new();
+    for (id, runtime) in runtimes.as_object().into_iter().flatten() {
         let identifier = runtime["runtimeIdentifier"].as_str().unwrap_or_default();
         let used = by_runtime
-            .get(identifier)
+            .and_then(|by_runtime| by_runtime.get(identifier))
             .and_then(|list| list.as_array())
             .is_some_and(|list| !list.is_empty());
         if used || runtime["deletable"] == serde_json::Value::Bool(false) {
@@ -1589,10 +2055,16 @@ fn simulator_items() -> Vec<Item> {
             .unwrap_or_default()
             .trim_start_matches("com.apple.platform.")
             .replace("simulator", " simulator");
+        let known = by_runtime.is_some();
+        let label = if known {
+            format!("Runtime {platform} {version}, no simulator uses it")
+        } else {
+            format!("Runtime {platform} {version}")
+        };
         let mut item = Item::new(
             "xcode",
-            &id,
-            format!("Runtime {platform} {version}, no simulator uses it"),
+            id,
+            label,
             Action::Run(vec![
                 "xcrun".into(),
                 "simctl".into(),
@@ -1602,6 +2074,17 @@ fn simulator_items() -> Vec<Item> {
             ]),
         )
         .with_detail(runtime["path"].as_str().unwrap_or_default().to_owned());
+        if !known {
+            let last = runtime["lastUsedAt"]
+                .as_str()
+                .and_then(fsutil::utc_time)
+                .map_or("macOS has no date of its last use".to_owned(), |time| {
+                    format!("It was last used {}", fsutil::ago(now, time))
+                });
+            item = item.optional(true).with_note(format!(
+                "macOS can't list the simulators, so one can need this runtime. {last}."
+            ));
+        }
         item.bytes = runtime["sizeBytes"].as_u64().unwrap_or_default();
         found.push(item);
     }
@@ -1698,6 +2181,246 @@ mod tests {
         );
         assert_eq!(kept, 0);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_browser_copy_stays_only_while_its_own_process_runs() {
+        let start = SystemTime::now() - Duration::from_secs(10 * 3_600);
+        let after = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        assert!(copy_in_use(&[start], after(0)));
+        assert!(copy_in_use(&[start], after(1)));
+        assert!(copy_in_use(&[start, after(120)], after(121)));
+        // The copies of runs that came and went beside a long one.
+        assert!(!copy_in_use(&[start], after(120)));
+        assert!(!copy_in_use(&[start, after(240)], after(120)));
+        assert!(!copy_in_use(&[], after(0)));
+    }
+
+    #[test]
+    fn a_workspace_waits_for_its_own_runner() {
+        let fixture = Fixture::new("ci");
+        let home = &fixture.root;
+        for folder in [
+            "actions-runner/app/_work/app",
+            "actions-runner/app-device/_work/app",
+            "ci-cache/app/targets",
+        ] {
+            fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        let runner = home.join("actions-runner/app-device");
+        let job = format!(
+            "{}/bin.2.338/Runner.Worker spawnclient 1 2",
+            runner.display()
+        );
+        let items = ci(&env(home, vec![process(&job, None)]));
+        let busy = |label: &str| by_label(&items, label).busy.clone();
+        assert_eq!(busy("app  runner workspace"), None);
+        assert_eq!(
+            busy("app-device  runner workspace").as_deref(),
+            Some("its runner works")
+        );
+        assert_eq!(busy("app  targets").as_deref(), Some("a CI job is running"));
+    }
+
+    #[test]
+    fn unused_cargo_downloads_go_while_cargo_builds() {
+        let fixture = Fixture::new("cargo-use");
+        let home = &fixture.root;
+        let cargo_home = home.join(".cargo");
+        for folder in [
+            "git/checkouts/app-1f/old",
+            "git/checkouts/app-1f/new",
+            "git/checkouts/app-1f/unknown",
+            "registry/src/index-2a/old-1.0.0",
+        ] {
+            fs::create_dir_all(cargo_home.join(folder)).unwrap();
+        }
+        let now = fsutil::unix(SystemTime::now());
+        let (old, new) = (now - 4 * 86_400, now - 2 * 86_400);
+        let database = cargo_home.join(".global-cache");
+        let tables = format!(
+            "create table git_db (id integer, name text, timestamp integer);
+             create table git_checkout (git_id integer, name text, size integer, timestamp integer);
+             create table registry_index (id integer, name text, timestamp integer);
+             create table registry_src
+                 (registry_id integer, name text, size integer, timestamp integer);
+             create table registry_crate
+                 (registry_id integer, name text, size integer, timestamp integer);
+             insert into git_db values (7, 'app-1f', {new});
+             insert into git_checkout values (7, 'old', null, {old}), (7, 'new', null, {new});
+             insert into registry_index values (3, 'index-2a', {new});
+             insert into registry_src values (3, 'old-1.0.0', 5, {old});"
+        );
+        output("sqlite3", &[&database.to_string_lossy(), &tables]).unwrap();
+        let project = home.join("code/project");
+        fs::create_dir_all(project.join("member")).unwrap();
+        let build = process("/x/bin/cargo build", Some(&project.join("member")));
+        let items = cargo(&env(home, vec![build.clone()]));
+        assert_eq!(items.len(), 3, "{items:#?}");
+        let checkouts = cargo_home.join("git/checkouts/app-1f");
+        let free = by_label(&items, "Git checkouts that no build used for 3 days");
+        assert_eq!(
+            (&free.busy, &free.paths),
+            (&None, &vec![checkouts.join("old")])
+        );
+        let mut used = by_label(&items, "Git checkouts").clone();
+        used.paths.sort();
+        assert_eq!(used.busy.as_deref(), Some("Cargo is building"));
+        assert_eq!(
+            used.paths,
+            [checkouts.join("new"), checkouts.join("unknown")]
+        );
+        // A build in a sandbox can't note its use, but its lock file names it.
+        let lock = "[[package]]\nname = \"old\"\nversion = \"1.0.0\"\n\
+                    source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n\
+                    [[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+                    source = \"git+https://github.com/x/app?rev=01d#01dcafe\"\n";
+        fs::write(project.join("Cargo.lock"), lock).unwrap();
+        let items = cargo(&env(home, vec![build.clone()]));
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label.starts_with("Git checkouts that"))
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|item| item.label.starts_with("Unpacked crate sources that"))
+        );
+        fs::write(
+            project.join("Cargo.lock"),
+            lock.replace("#01dcafe", "#oldcafe"),
+        )
+        .unwrap();
+        let items = cargo(&env(home, vec![build.clone()]));
+        assert!(items.iter().all(|item| item.busy.is_some()), "{items:#?}");
+        // Nor is the folder of every build known.
+        let hidden = process("/x/bin/cargo build", None);
+        let items = cargo(&env(home, vec![hidden]));
+        assert!(items.iter().all(|item| item.busy.is_some()), "{items:#?}");
+        // Without the database every download waits.
+        fs::remove_file(&database).unwrap();
+        let items = cargo(&env(home, vec![build]));
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.busy.is_some()));
+    }
+
+    #[test]
+    fn old_temporary_files_go_and_live_ones_stay() {
+        let fixture = Fixture::new("temp");
+        let root = fixture.root.join("T");
+        for folder in ["old/deep", "large", "socket", "used", "own", "open app"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join("file"), b"x").unwrap();
+        }
+        fs::write(root.join("archive.tar"), b"x").unwrap();
+        let open = format!("p7\ncEditor\nn{}/open app/file\n", root.display());
+        fs::create_dir_all(root.join("empty")).unwrap();
+        let large = fs::File::create(root.join("large/file")).unwrap();
+        std::io::Write::write_all(&mut &large, &vec![1u8; LARGE_TEMP as usize]).unwrap();
+        // The path of a socket has room for 104 bytes only.
+        let socket = std::env::temp_dir().join(format!("cs-{}", std::process::id()));
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        fs::rename(&socket, root.join("socket/s")).unwrap();
+        // A checkout with work that no server has.
+        checkout::tests::run(
+            &fixture.root,
+            &[
+                "clone",
+                "-q",
+                fixture.root.join("origin.git").to_str().unwrap(),
+                root.join("own/app").to_str().unwrap(),
+            ],
+        );
+        fs::write(root.join("own/app/new.rs"), b"new").unwrap();
+
+        let command = format!("tail -f {}/used/file", root.display());
+        let mut env = env(&fixture.root, vec![process(&command, None)]);
+        assert!(old_temp_entries(&env, &open, &root, "folder").is_empty());
+        env.now = SystemTime::now() + Duration::from_secs(48 * 3_600);
+        let rule = Rule {
+            min_bytes: 0,
+            ..rule("temp-files").unwrap().clone()
+        };
+        let mut items = old_temp_entries(&env, &open, &root, "folder");
+        assert_eq!(items.len(), 3, "{items:#?}");
+        let small = by_label(&items, "2 smaller entries of the folder");
+        let mut paths = small.paths.clone();
+        paths.sort();
+        assert_eq!(paths, [root.join("archive.tar"), root.join("old")]);
+        assert_eq!(by_label(&items, "large").busy, None);
+        let used = env.used_entries(&open, &root);
+        assert_eq!(used["open app"], "Editor");
+        assert_eq!(used["used"], "tail");
+        items.retain(|item| item.label == "own");
+        let own = crate::store::check(&rule, &env, items.remove(0));
+        assert_eq!(own.busy.as_deref(), Some("app: 1 file is not committed"));
+    }
+
+    #[test]
+    fn the_spec_repository_counts_its_files_from_the_index() {
+        let fixture = Fixture::new("specs");
+        let specs = fixture.root.join(".cocoapods/repos/cocoapods");
+        assert!(cocoapods_specs(&env(&fixture.root, vec![process("zsh", None)])).is_none());
+        fs::create_dir_all(specs.parent().unwrap()).unwrap();
+        let (from, to) = (fixture.root.join("origin.git"), specs.to_string_lossy());
+        let clone = ["clone", "-q", &from.to_string_lossy(), &to];
+        checkout::tests::run(&fixture.root, &clone);
+        let tracked = checkout::git(&specs, &["ls-files"])
+            .unwrap()
+            .lines()
+            .count();
+        assert!(tracked > 0);
+        assert_eq!(
+            tracked_files(&specs.join(".git/index")),
+            Some(tracked as u32)
+        );
+        let item = cocoapods_specs(&env(&fixture.root, vec![process("zsh", None)])).unwrap();
+        assert!(item.optional && item.busy.is_none());
+        assert!(item.bytes > tracked as u64 * 4_096);
+        let item = cocoapods_specs(&env(&fixture.root, vec![process("pod", None)])).unwrap();
+        assert_eq!(item.busy.as_deref(), Some("pod is running"));
+    }
+
+    #[test]
+    fn runtimes_have_no_tick_while_the_simulators_are_not_known() {
+        let runtimes: serde_json::Value = serde_json::from_str(
+            r#"{
+                "A": {
+                    "runtimeIdentifier": "iOS-18-1",
+                    "platformIdentifier": "com.apple.platform.iphonesimulator",
+                    "version": "18.1", "deletable": true, "sizeBytes": 8,
+                    "lastUsedAt": "2026-05-04T14:14:43Z"
+                },
+                "B": {
+                    "runtimeIdentifier": "iOS-26-5",
+                    "platformIdentifier": "com.apple.platform.iphonesimulator",
+                    "version": "26.5", "deletable": true, "sizeBytes": 9
+                }
+            }"#,
+        )
+        .unwrap();
+        let now = fsutil::utc_time("2026-12-24T14:14:43Z").unwrap();
+        let devices: serde_json::Value =
+            serde_json::from_str(r#"{ "iOS-26-5": [{ "name": "iPhone" }], "iOS-18-1": [] }"#)
+                .unwrap();
+        let items = runtime_items(devices.as_object(), &runtimes, now);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].label,
+            "Runtime iphone simulator 18.1, no simulator uses it"
+        );
+        assert!(!items[0].optional);
+        let items = runtime_items(None, &runtimes, now);
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.optional));
+        let old = by_label(&items, "Runtime iphone simulator 18.1");
+        assert!(
+            old.note
+                .as_deref()
+                .unwrap()
+                .ends_with("It was last used 234 d ago.")
+        );
     }
 
     fn env(home: &Path, processes: Vec<Process>) -> Env {
@@ -2035,6 +2758,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plist_version(&file).as_deref(), Some("158.0.1"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

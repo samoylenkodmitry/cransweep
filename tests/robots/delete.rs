@@ -1,4 +1,5 @@
-//! Presses Delete on three cards in a row and checks that the deletes run.
+//! Presses Delete on three cards in a row and checks that the deletes run and
+//! that the cards stay in place when the confirmation closes.
 //! The window runs in a scratch home folder with made-up build folders, Codex
 //! worktrees and git worktrees, and with only the rules that look there, so
 //! the robot can't reach the data of the person. A worktree with a file that
@@ -20,6 +21,8 @@ const LIMIT: Duration = Duration::from_secs(120);
 // Enough small files that the first delete still runs while the robot
 // asks for the second one.
 const SMALL_FILES: usize = 40_000;
+// Projects whose rows make the list taller than the window.
+const MORE_PROJECTS: usize = 10;
 
 struct Fixture {
     home: PathBuf,
@@ -111,6 +114,16 @@ fn make_fixture() -> Fixture {
         fs::write(dir.join(format!("unit-{file}.o")), b"object").unwrap();
     }
     fs::write(small.join("target/debug/app"), vec![1u8; 12_000_000]).unwrap();
+    let mut builds = vec![big.join("target"), small.join("target")];
+    for number in 0..MORE_PROJECTS {
+        let project = projects.join(format!("more-{number}"));
+        fs::create_dir_all(project.join("target/debug")).unwrap();
+        fs::write(project.join("Cargo.toml"), b"[package]\nname = \"x\"\n").unwrap();
+        fs::write(project.join(".gitignore"), b"target\n").unwrap();
+        fs::write(project.join("target/debug/app"), vec![1u8; 10_100_000]).unwrap();
+        git(&project, &["init", "-q"]);
+        builds.push(project.join("target"));
+    }
     let worktree = home.join(".codex/worktrees/old-task");
     fs::create_dir_all(worktree.join("src")).unwrap();
     fs::write(worktree.join("src/main.rs"), b"fn main() {}").unwrap();
@@ -119,7 +132,9 @@ fn make_fixture() -> Fixture {
     fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     fs::write(repo.join("a.txt"), b"a").unwrap();
-    git(&repo, &["add", "a.txt"]);
+    fs::write(repo.join("Cargo.toml"), b"[package]\nname = \"x\"\n").unwrap();
+    fs::write(repo.join(".gitignore"), b"target\n").unwrap();
+    git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "a"]);
     let trees = ["merged", "dirty", "ahead"].map(|branch| {
         let tree = code.join(branch);
@@ -129,6 +144,10 @@ fn make_fixture() -> Fixture {
     });
     let [merged, dirty, ahead] = trees;
     fs::write(dirty.join("new.rs"), b"not committed").unwrap();
+    // The delete of this build folder must not make its worktree look new.
+    fs::create_dir_all(merged.join("target/debug")).unwrap();
+    fs::write(merged.join("target/debug/app"), vec![1u8; 12_000_000]).unwrap();
+    builds.push(merged.join("target"));
     git(&ahead, &["commit", "-q", "--allow-empty", "-m", "more"]);
     let hours_ago = SystemTime::now() - Duration::from_secs(9 * 3_600);
     backdate(&home, hours_ago);
@@ -145,7 +164,7 @@ fn make_fixture() -> Fixture {
     assert!(status.success(), "chflags uchg failed");
     Fixture {
         home,
-        builds: vec![big.join("target"), small.join("target")],
+        builds,
         worktrees: vec![worktree, merged],
         kept: vec![repo, dirty.join("new.rs"), ahead],
     }
@@ -155,31 +174,45 @@ fn center((x, y, width, height): (f32, f32, f32, f32)) -> (f32, f32) {
     (x + width / 2.0, y + height / 2.0)
 }
 
-// Clicks the Nuke button in the header row of the card titled `title`,
-// then Delete in the confirmation. A Nuke button of another card is never
-// clicked.
-fn nuke_card(robot: &Robot, title: &str) -> Result<(), String> {
-    let (_, title_y, _, _) = robot
+fn card_top(robot: &Robot, title: &str) -> Result<f32, String> {
+    let (_, y, _, _) = robot
         .find_text_bounds_exact(title)?
         .ok_or_else(|| format!("no card titled {title}"))?;
+    Ok(y)
+}
+
+// Scrolls the card titled `title` to the upper part of the window, clicks the
+// Nuke button in its header row, then the button `answer` of the confirmation.
+// A Nuke button of another card is never clicked. Returns how far the card
+// moved while the confirmation was open and closed.
+fn nuke_card(robot: &Robot, title: &str, answer: &str) -> Result<f32, String> {
+    robot.mouse_move(540.0, 400.0)?;
+    robot.mouse_scroll(0.0, 220.0 - card_top(robot, title)?)?;
+    robot.pump_frames(6)?;
+    let top = card_top(robot, title)?;
     let (x, y, width, height, label) = robot
         .find_text_by_prefix("Nuke ")?
         .ok_or_else(|| format!("no Nuke button for {title}"))?;
-    if (y - title_y).abs() > 60.0 {
+    if (y - top).abs() > 60.0 {
         return Err(format!(
             "the first Nuke button ({label}) is not in the row of {title}"
         ));
     }
-    println!("{title}: {label}");
+    println!("{title}: {label}, {answer}");
     robot.click(x + width / 2.0, y + height / 2.0)?;
     robot.pump_frames(6)?;
-    let delete = robot
-        .find_text_bounds_exact("Delete")?
-        .ok_or("the confirmation has no Delete")?;
-    let (x, y) = center(delete);
+    let button = robot
+        .find_text_bounds_exact(answer)?
+        .ok_or_else(|| format!("the confirmation has no {answer}"))?;
+    let (x, y) = center(button);
     robot.click(x, y)?;
-    robot.pump_frames(4)?;
-    Ok(())
+    // The cards are out of reach while the confirmation fades out.
+    let end = Instant::now() + Duration::from_secs(5);
+    while card_top(robot, title).is_err() && Instant::now() < end {
+        robot.pump_frames(4)?;
+    }
+    robot.pump_frames(6)?;
+    Ok(card_top(robot, title)? - top)
 }
 
 fn wait_for(
@@ -210,9 +243,23 @@ fn check(robot: &Robot, fixture: &Fixture) -> Result<(), String> {
     println!("scan took {took:.1} s");
     robot.pump_frames(3)?;
     save(robot, "1-scanned")?;
-    nuke_card(robot, "Build folders")?;
-    nuke_card(robot, "Codex worktrees")?;
-    nuke_card(robot, "Old git worktrees")?;
+    // The rows of the first card push the button at the top of the window out
+    // of view: a jump to it moves the cards.
+    let (x, y, width, height, label) = robot
+        .find_text_by_prefix("Show ")?
+        .ok_or("no card lists items")?;
+    println!("opening: {label}");
+    robot.click(x + width / 2.0, y + height / 2.0)?;
+    robot.pump_frames(4)?;
+    for answer in ["Cancel", "Delete"] {
+        let moved = nuke_card(robot, "Build folders", answer)?;
+        if moved.abs() > 0.5 {
+            save(robot, "2-moved")?;
+            return Err(format!("{answer} moved the cards by {moved} points"));
+        }
+    }
+    nuke_card(robot, "Codex worktrees", "Delete")?;
+    nuke_card(robot, "Old git worktrees", "Delete")?;
     save(robot, "2-running")?;
     let waiting = robot.find_text_bounds_exact("Waiting")?.is_some();
     let progress = robot
