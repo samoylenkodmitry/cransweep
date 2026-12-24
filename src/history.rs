@@ -30,6 +30,11 @@ pub struct RuleHistory {
 pub struct History {
     pub rules: BTreeMap<String, RuleHistory>,
     pub freed_total: u64,
+    /// Whether the deletes count the bytes that the disk got back. Version
+    /// 0.2.2 and older counted the blocks that APFS clones share once for
+    /// each clone.
+    #[serde(default)]
+    pub real_bytes: bool,
 }
 
 const KEPT_SCANS: usize = 120;
@@ -49,8 +54,24 @@ impl History {
     pub fn load() -> Self {
         fs::read_to_string(Self::file())
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
             .unwrap_or_default()
+            .corrected()
+    }
+
+    // The copies of a browser share nearly all their blocks, so an old count
+    // of their deletes says terabytes. It goes, as the real one is not known.
+    fn corrected(mut self) -> Self {
+        if !self.real_bytes {
+            if let Some(clones) = self.rules.get_mut("browser-clones") {
+                let wrong: u64 = clones.nukes.iter().map(|sample| sample.bytes).sum();
+                self.freed_total = self.freed_total.saturating_sub(wrong);
+                clones.nukes.clear();
+                clones.left.clear();
+            }
+            self.real_bytes = true;
+        }
+        self
     }
 
     pub fn save(&self) {
@@ -110,6 +131,26 @@ mod tests {
         assert_eq!(scans.len(), 2);
         assert_eq!(scans[0].bytes, 20);
         assert_eq!(scans[1].bytes, 30);
+    }
+
+    #[test]
+    fn an_old_count_of_shared_blocks_goes() {
+        let old = r#"{
+            "rules": {
+                "browser-clones": {
+                    "scans": [{ "at": 1, "bytes": 0 }],
+                    "nukes": [{ "at": 1, "bytes": 4128346304512 }],
+                    "left": [{ "at": 1, "bytes": 0 }]
+                },
+                "builds": { "scans": [], "nukes": [{ "at": 1, "bytes": 7 }] }
+            },
+            "freed_total": 4128346304519
+        }"#;
+        let mut history = serde_json::from_str::<History>(old).unwrap().corrected();
+        assert_eq!(history.freed_total, 7);
+        assert!(history.rule("browser-clones").unwrap().nukes.is_empty());
+        history.record_nuke("browser-clones", 5, 0, 2);
+        assert_eq!(history.corrected().freed_total, 12);
     }
 
     #[test]

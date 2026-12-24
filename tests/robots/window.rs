@@ -89,9 +89,13 @@ fn check(robot: &Robot) -> Result<(), String> {
             .find_text_bounds_exact("Cancel")?
             .ok_or("the confirmation has no Cancel")?;
         robot.click(x + width / 2.0, y + height / 2.0)?;
-        robot.pump_frames(6)?;
-        if robot.find_text_bounds_exact("Cancel")?.is_some() {
-            return Err("Cancel did not close the confirmation".into());
+        // The confirmation fades out.
+        let started = Instant::now();
+        while robot.find_text_bounds_exact("Cancel")?.is_some() {
+            if started.elapsed() > Duration::from_secs(5) {
+                return Err("Cancel did not close the confirmation".into());
+            }
+            robot.pump_frames(4)?;
         }
     }
     robot.mouse_move(540.0, 600.0)?;

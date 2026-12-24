@@ -6,6 +6,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use crate::checkout::{self, Kind};
 use crate::fsutil;
@@ -14,7 +15,7 @@ use crate::model::{Action, Item};
 /// What a delete did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
-    /// The bytes that the removed files took.
+    /// The bytes that the disk got back.
     pub freed: u64,
     /// The items that are gone in full.
     pub deleted: usize,
@@ -31,6 +32,9 @@ pub struct Progress {
     pub label: String,
     /// The bytes freed so far, the items before this one included.
     pub freed: u64,
+    /// The bytes of the files removed so far, counted as the scan counts
+    /// them: APFS clones in full. `passed` of `total` is done.
+    pub passed: u64,
     /// The bytes of all items, as the last scan measured them.
     pub total: u64,
     /// The files and folders removed so far.
@@ -54,6 +58,7 @@ pub fn nuke(items: &[Item], report: &mut dyn FnMut(&Progress)) -> Outcome {
         let failures = run(&item.action, &mut progress, report);
         if matches!(item.action, Action::Run(_)) && failures.is_empty() {
             progress.freed += item.bytes;
+            progress.passed += item.bytes;
         }
         outcome.freed += progress.freed - before;
         if failures.is_empty() {
@@ -168,14 +173,20 @@ fn remove(
             return;
         }
     };
-    let mut removed = |meta: &fs::Metadata, progress: &mut Progress| {
-        progress.freed += meta.blocks() * 512;
+    let _date = ParentDate::keep(root);
+    let mut removed = |meta: &fs::Metadata, freed: u64, progress: &mut Progress| {
+        progress.freed += freed;
+        // The last name of a file with several counts.
+        if meta.is_dir() || meta.nlink() == 1 {
+            progress.passed += meta.blocks() * 512;
+        }
         progress.entries += 1;
         report(progress);
     };
     if !meta.is_dir() {
+        let freed = fsutil::freed_by_delete(root, &meta);
         match fix_and_retry(root, root, || fs::remove_file(root)) {
-            Ok(()) => removed(&meta, progress),
+            Ok(()) => removed(&meta, freed, progress),
             Err(error) => failures.push(format!("{}: {error}", fsutil::tilde(root))),
         }
         return;
@@ -191,7 +202,7 @@ fn remove(
     while let Some((dir, dir_meta, emptied)) = stack.pop() {
         if emptied {
             match fix_and_retry(&dir, root, || fs::remove_dir(&dir)) {
-                Ok(()) => removed(&dir_meta, progress),
+                Ok(()) => removed(&dir_meta, dir_meta.blocks() * 512, progress),
                 // A folder with an entry that stayed: that entry is the error.
                 Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
                 Err(error) => failures.push(format!("{}: {error}", fsutil::tilde(&dir))),
@@ -221,8 +232,9 @@ fn remove(
         // first, so Cargo unpacks the crate again when part of it stays.
         let marker = dir.join(CARGO_MARKER);
         if let Ok(meta) = fs::symlink_metadata(&marker) {
+            let freed = fsutil::freed_by_delete(&marker, &meta);
             match fix_and_retry(&marker, root, || fs::remove_file(&marker)) {
-                Ok(()) => removed(&meta, progress),
+                Ok(()) => removed(&meta, freed, progress),
                 Err(error) => failures.push(format!("{}: {error}", fsutil::tilde(&marker))),
             }
         }
@@ -249,11 +261,34 @@ fn remove(
                 stack.push((path, meta, false));
                 continue;
             }
+            let freed = fsutil::freed_by_delete(&path, &meta);
             match fix_and_retry(&path, root, || fs::remove_file(&path)) {
-                Ok(()) => removed(&meta, progress),
+                Ok(()) => removed(&meta, freed, progress),
                 Err(error) => failures.push(format!("{}: {error}", fsutil::tilde(&path))),
             }
         }
+    }
+}
+
+// A delete changes the date of the folder around the deleted one. That is no
+// work in the folder: a worktree whose build folder went must not look new.
+// Gives the folder its date back at the end of the delete.
+struct ParentDate {
+    folder: PathBuf,
+    modified: SystemTime,
+}
+
+impl ParentDate {
+    fn keep(path: &Path) -> Option<Self> {
+        let folder = path.parent()?.to_path_buf();
+        let modified = fs::metadata(&folder).ok()?.modified().ok()?;
+        Some(Self { folder, modified })
+    }
+}
+
+impl Drop for ParentDate {
+    fn drop(&mut self) {
+        let _ = fs::File::open(&self.folder).and_then(|folder| folder.set_modified(self.modified));
     }
 }
 
@@ -319,8 +354,8 @@ fn unlock(path: &Path) {
 /// Refuses a path that is not deep inside the home folder or the per-user
 /// temporary folders, so a wrong rule can't delete a whole folder tree:
 /// three levels below home, two inside a hidden folder of home, four below
-/// /private/var/folders, and the session folders of Claude Code below
-/// /private/tmp.
+/// /private/var/folders, the session folders of Claude Code below
+/// /private/tmp and the other entries of /private/tmp.
 pub fn guard(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err(format!("{} is not an absolute path", path.display()));
@@ -345,9 +380,13 @@ pub fn guard(path: &Path) -> Result<(), String> {
         Err(_) => {
             let temp = Path::new("/private/var/folders");
             let temp_alias = Path::new("/var/folders");
+            let scratch = fsutil::claude_scratch();
             matches!(depth(temp), Ok(below) if below >= 4)
                 || matches!(depth(temp_alias), Ok(below) if below >= 4)
-                || matches!(depth(&fsutil::claude_scratch()), Ok(below) if below >= 2)
+                || match depth(&scratch) {
+                    Ok(below) => below >= 2,
+                    Err(_) => matches!(depth(Path::new(fsutil::SHARED_TEMP)), Ok(1..)),
+                }
         }
     };
     if allowed {
@@ -388,7 +427,9 @@ mod tests {
         assert!(guard(&scratch.join("s/123")).is_ok());
         assert!(guard(&scratch.join("s")).is_err());
         assert!(guard(&scratch).is_err());
-        assert!(guard(Path::new("/private/tmp/other/s/123")).is_err());
+        assert!(guard(Path::new("/private/tmp/other")).is_ok());
+        assert!(guard(Path::new("/private/tmp")).is_err());
+        assert!(guard(Path::new("/tmp/other")).is_err());
     }
 
     // A fresh folder under the per-user temporary folder, which the guard
@@ -538,6 +579,50 @@ mod tests {
         assert!(!folder.join("file").exists());
         assert_eq!(outcome.deleted, 0);
         assert!(outcome.errors[0].contains("another disk is mounted"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn freed_bytes_are_those_the_disk_gets_back() {
+        const FILE: usize = 4 * 1024 * 1024;
+        let dir = scratch("shared");
+        let (kept, target) = (dir.join("kept"), dir.join("target"));
+        fs::create_dir_all(&target).unwrap();
+        fs::write(&kept, vec![7u8; FILE]).unwrap();
+        // On APFS `fs::copy` makes a clone that shares its blocks.
+        fs::copy(&kept, target.join("clone")).unwrap();
+        fs::hard_link(&kept, target.join("second-name")).unwrap();
+        fs::write(target.join("own"), vec![8u8; FILE]).unwrap();
+        fs::hard_link(target.join("own"), target.join("own-too")).unwrap();
+        let file = fs::File::open(&kept).unwrap();
+        file.sync_all().unwrap();
+        let mut last = Progress::default();
+        let outcome = nuke(
+            &[item(Action::Remove(vec![target.clone()]))],
+            &mut |progress| last = progress.clone(),
+        );
+        assert_eq!(outcome.deleted, 1, "{:?}", outcome.errors);
+        assert_eq!(outcome.freed, FILE as u64);
+        // The scan counts the clone in full, so the bar does too.
+        assert_eq!(last.passed, 2 * FILE as u64);
+        assert_eq!(fs::read(&kept).unwrap().len(), FILE);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_folder_around_a_deleted_one_keeps_its_date() {
+        let dir = scratch("date");
+        let project = dir.join("project");
+        fs::create_dir_all(project.join("target/debug")).unwrap();
+        fs::write(project.join("target/debug/app"), b"app").unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(9 * 3_600);
+        fs::File::open(&project).unwrap().set_modified(old).unwrap();
+        let outcome = nuke(
+            &[item(Action::Remove(vec![project.join("target")]))],
+            &mut |_| {},
+        );
+        assert_eq!(outcome.deleted, 1, "{:?}", outcome.errors);
+        assert_eq!(fsutil::measure(&project).newest, Some(old));
         fs::remove_dir_all(&dir).unwrap();
     }
 

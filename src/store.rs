@@ -80,7 +80,7 @@ impl Done {
     }
 }
 
-/// A line at the top of the window.
+/// A line under the cards of the window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub text: String,
@@ -510,7 +510,7 @@ pub fn scan_rule(rule: &Rule, env: &Env) -> Vec<Item> {
 }
 
 // Measures `item` and says why it stays, when it does.
-fn check(rule: &Rule, env: &Env, mut item: Item) -> Item {
+pub(crate) fn check(rule: &Rule, env: &Env, mut item: Item) -> Item {
     if item.paths.is_empty() {
         return item;
     }

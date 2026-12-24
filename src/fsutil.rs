@@ -1,8 +1,7 @@
 //! Sizes on disk, running processes and small file helpers.
 
-use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,11 +13,14 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// The temporary folder that all users of the Mac share.
+pub const SHARED_TEMP: &str = "/private/tmp";
+
 /// The folder where Claude Code keeps the scratch files of its sessions.
 pub fn claude_scratch() -> PathBuf {
     // SAFETY: `getuid` has no arguments and can't fail.
     let user = unsafe { libc::getuid() };
-    PathBuf::from(format!("/private/tmp/claude-{user}"))
+    Path::new(SHARED_TEMP).join(format!("claude-{user}"))
 }
 
 /// `path` with the home folder written as `~`.
@@ -47,6 +49,8 @@ pub struct Size {
     pub repositories: Vec<PathBuf>,
     /// A folder where another disk is mounted. Its files do not count.
     pub mount: Option<PathBuf>,
+    /// A program can listen on a socket among the files.
+    pub socket: bool,
 }
 
 impl Size {
@@ -55,11 +59,13 @@ impl Size {
         self.newest = self.newest.max(other.newest);
         self.repositories.extend(other.repositories);
         self.mount = self.mount.take().or(other.mount);
+        self.socket |= other.socket;
     }
 }
 
-/// Measures the files under `path`. Hard links count once. The walk stays on
-/// the volume of `path` and does not follow symbolic links. APFS clones count
+/// Measures the files under `path`. Each name of a file with several names
+/// counts its part of the blocks, as the last name that goes frees them. The
+/// walk stays on the volume of `path` and does not follow symbolic links. APFS clones count
 /// in full, as the file system does not say which blocks two clones share.
 pub fn measure(path: &Path) -> Size {
     measure_with(path, &|_| None)
@@ -72,7 +78,6 @@ pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size 
         return Size::default();
     };
     let device = root.dev();
-    let mut seen = HashSet::new();
     let mut size = Size {
         bytes: root.blocks() * 512,
         newest: root.modified().ok(),
@@ -102,11 +107,9 @@ pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size 
                 continue;
             }
             has_git |= entry_name == ".git";
+            size.socket |= meta.file_type().is_socket();
             if entry_name == "HEAD" || entry_name == "objects" || entry_name == "refs" {
                 bare += 1;
-            }
-            if !meta.is_dir() && meta.nlink() > 1 && !seen.insert(meta.ino()) {
-                continue;
             }
             if meta.is_dir()
                 && !in_git
@@ -115,7 +118,12 @@ pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size 
                 size.add(part);
                 continue;
             }
-            size.bytes += meta.blocks() * 512;
+            let names = if meta.is_dir() {
+                1
+            } else {
+                meta.nlink().max(1)
+            };
+            size.bytes += meta.blocks() * 512 / names;
             if let Ok(modified) = meta.modified()
                 && size.newest.is_none_or(|known| modified > known)
                 && !NOT_A_CHANGE.iter().any(|name| entry_name == *name)
@@ -132,6 +140,69 @@ pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size 
     }
     size.repositories.sort();
     size
+}
+
+/// The bytes that a delete of the file `path` with `meta` gives back to the
+/// disk. Blocks that an APFS clone or a snapshot shares stay in use. A file
+/// with a second name keeps all its blocks.
+pub fn freed_by_delete(path: &Path, meta: &fs::Metadata) -> u64 {
+    let blocks = meta.blocks() * 512;
+    if meta.is_dir() || blocks == 0 {
+        return blocks;
+    }
+    if meta.nlink() > 1 {
+        return 0;
+    }
+    private_bytes(path).map_or(blocks, |private| private.min(blocks))
+}
+
+// The bytes of a file that no other file and no snapshot shares. `None` on a
+// disk that does not tell them.
+fn private_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    // The kernel packs the answer to 4 bytes.
+    #[repr(C, packed(4))]
+    struct Answer {
+        length: u32,
+        returned: libc::attribute_set_t,
+        private: i64,
+    }
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut wanted = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        // With the option for extended attributes the call reads them from
+        // the fork group.
+        forkattr: libc::ATTR_CMNEXT_PRIVATESIZE,
+    };
+    let mut answer = std::mem::MaybeUninit::<Answer>::zeroed();
+    // SAFETY: `path` is a valid C string, and the call writes at most the
+    // size of `Answer` into `answer`.
+    let status = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&raw mut wanted).cast(),
+            answer.as_mut_ptr().cast(),
+            size_of::<Answer>(),
+            libc::FSOPT_NOFOLLOW | libc::FSOPT_ATTR_CMN_EXTENDED,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    // SAFETY: the structure holds only numbers and was zeroed before the call.
+    let answer = unsafe { answer.assume_init() };
+    let returned = answer.returned;
+    if returned.forkattr & libc::ATTR_CMNEXT_PRIVATESIZE == 0 {
+        return None;
+    }
+    let private = answer.private;
+    u64::try_from(private).ok()
 }
 
 /// Whether another disk is mounted at the folder `path` with `meta`.
@@ -319,6 +390,27 @@ pub fn younger(now: SystemTime, time: SystemTime, limit: Duration) -> bool {
     now.duration_since(time).map_or(true, |age| age < limit)
 }
 
+/// The time that `text` such as `2026-05-04T14:14:43Z` names.
+pub fn utc_time(text: &str) -> Option<SystemTime> {
+    let mut parts = text.strip_suffix('Z')?.split(['-', 'T', ':']);
+    let mut next = || parts.next()?.split('.').next()?.parse::<u64>().ok();
+    let (year, month, day) = (next()?, next()?, next()?);
+    let (hour, minute, second) = (next()?, next()?, next()?);
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days since 1 March of year 0: a leap day is the last day of its year.
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    const DAYS_TO_1970: u64 = 719_468;
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day - 1;
+    let seconds = (days - DAYS_TO_1970) * 86_400 + hour * 3_600 + minute * 60 + second;
+    Some(UNIX_EPOCH + Duration::from_secs(seconds))
+}
+
 /// Seconds since 1970.
 pub fn unix(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
@@ -357,6 +449,16 @@ pub fn ago(now: SystemTime, time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utc_time_reads_the_dates_of_simctl() {
+        let seconds = |text: &str| utc_time(text).map(unix);
+        assert_eq!(seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(seconds("2024-02-29T12:30:05Z"), Some(1_709_209_805));
+        assert_eq!(seconds("2026-05-04T14:14:43.5Z"), Some(1_777_904_083));
+        assert_eq!(seconds("2026-05-04"), None);
+        assert_eq!(seconds("2026-13-04T14:14:43Z"), None);
+    }
 
     #[test]
     fn processes_tell_their_working_folder() {
