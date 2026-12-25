@@ -309,10 +309,11 @@ pub fn copies(env: &Env) -> Vec<Item> {
         .map(|copy| {
             let kept = tilde(&copy.kept);
             let other = copy.files - copy.same;
+            let percent = copy.same * 100 / copy.files;
             Item::new(
                 "copies",
                 &copy.path.to_string_lossy(),
-                format!("{}  copy", name(&copy.path)),
+                format!("{}  {percent}% the same", name(&copy.path)),
                 Action::RemoveClone {
                     path: copy.path.clone(),
                     kept: copy.kept.clone(),
@@ -322,7 +323,7 @@ pub fn copies(env: &Env) -> Vec<Item> {
             .optional(true)
             .with_note(if other == 0 {
                 format!(
-                    "{kept} stays. It has all {} files of this copy.",
+                    "{kept} stays. It has all {} files of this copy, by path and size.",
                     copy.files
                 )
             } else {
@@ -331,9 +332,8 @@ pub fn copies(env: &Env) -> Vec<Item> {
                     _ => format!("{other} files differ or are only here"),
                 };
                 format!(
-                    "{kept} stays. It has {}% of the files of this copy with the same path and \
-                     size. {rest}.",
-                    copy.same * 100 / copy.files
+                    "{kept} stays. It has {percent}% of the files of this copy, by path and \
+                     size. {rest}."
                 )
             })
         })
@@ -534,8 +534,15 @@ pub fn series(env: &Env) -> Vec<Item> {
     let tree = env.tree();
     let copies: HashSet<&Path> = copies_in(tree)
         .iter()
-        .flat_map(|copy| [copy.path.as_path(), copy.kept.as_path()])
+        .map(|copy| copy.path.as_path())
         .collect();
+    // The rule for copies says that this folder stays.
+    let promised = |member: &Path| {
+        copies_in(tree)
+            .iter()
+            .find(|copy| copy.kept.starts_with(member))
+            .map(|copy| format!("the copy of {} that stays is in it", name(&copy.kept)))
+    };
     let all: Vec<&Series> = tree.series.iter().collect();
     let mut found: Vec<(&Series, Vec<(PathBuf, Size)>)> = fsutil::parallel(&all, |series| {
         // Only git can say that folders with bare numbers are output. They
@@ -582,14 +589,14 @@ pub fn series(env: &Env) -> Vec<Item> {
     found.retain(|(series, _)| !series.folder.ancestors().any(|above| outer.contains(above)));
     found
         .into_iter()
-        .flat_map(|(series, members)| {
+        .flat_map(|(series, mut members)| {
             let count = members.len();
-            let newest = name(&members[0].0);
+            let (newest, size) = members.remove(0);
+            let newest = format!("{} ({})", name(&newest), fsutil::bytes(size.bytes));
             let kind = if series.archives { "files" } else { "folders" };
             members
                 .into_iter()
-                .enumerate()
-                .map(move |(at, (member, _))| {
+                .map(|(member, _)| {
                     let action = if series.archives {
                         Action::Remove(vec![member.clone()])
                     } else {
@@ -597,17 +604,16 @@ pub fn series(env: &Env) -> Vec<Item> {
                             path: member.clone(),
                         }
                     };
-                    let item = Item::new(
+                    Item::new(
                         "series",
                         &member.to_string_lossy(),
                         format!("{}  1 of {count}", name(&member)),
                         action,
                     )
-                    .optional(true);
-                    if at == 0 {
-                        return item.busy(Some(format!("it is the newest of {count} {kind}")));
-                    }
-                    item.busy(env.used_by(&member)).with_note(format!(
+                    .busy(promised(&member))
+                    .busy(env.used_by(&member))
+                    .optional(true)
+                    .with_note(format!(
                         "One of {count} {kind} with such a name. {newest} is the newest and \
                          stays. This one can be the only copy of its files."
                     ))

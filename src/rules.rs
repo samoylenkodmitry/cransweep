@@ -268,7 +268,7 @@ pub const RULES: &[Rule] = &[
                 stays. Each of the others can be the only copy of its files, so none has a tick. In a checkout \
                 only folders that git ignores count.",
         fresh_for: Some(Duration::from_secs(24 * 3_600)),
-        min_bytes: 10 * MB,
+        min_bytes: 40 * MB,
         asks_git: true,
         find: repeats::series,
     },
@@ -2687,7 +2687,7 @@ mod tests {
         let repo = &fixture.repo;
         let fill = |folder: PathBuf| {
             fs::create_dir_all(&folder).unwrap();
-            fs::write(folder.join("log"), vec![1; 12_000_000]).unwrap();
+            fs::write(folder.join("log"), vec![1; 42_000_000]).unwrap();
             std::thread::sleep(Duration::from_millis(20));
         };
         for number in 1..=3 {
@@ -2709,7 +2709,7 @@ mod tests {
         checkout::tests::commit(&unsaved, "only here");
         fill(repo.join("runs/run-3"));
         let items = later("series", &mut env(home, vec![process("zsh", None)]));
-        let mut expected: Vec<String> = (1..=3)
+        let mut expected: Vec<String> = (1..=2)
             .flat_map(|number| {
                 [
                     tilde(&repo.join(format!("runs/run-{number}"))),
@@ -2723,9 +2723,37 @@ mod tests {
         let busy = |label: &str| by_label(&items, label).busy.clone();
         assert_eq!(busy("run-1  1 of 3"), None);
         assert!(busy("run-2  1 of 3").is_some());
+        let note = by_label(&items, "run-1  1 of 3").note.clone().unwrap();
+        assert!(note.contains("run-3 (42.0 MB) is the newest"), "{note}");
+    }
+
+    #[test]
+    fn a_series_holds_the_copy_that_stays() {
+        let fixture = Fixture::new("rule-series-copies");
+        let home = &fixture.root;
+        for number in 1..=3 {
+            let run = home.join(format!("out/run-{number}"));
+            project(&run.join("app"), 40, "same");
+            fs::write(run.join("film"), vec![1; 30_000_000]).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The first run ended last. Its source is the oldest.
+        fs::write(home.join("out/run-1/end.log"), b"end").unwrap();
+        let mut env = env(home, vec![process("zsh", None)]);
+        let copies = later("copies", &mut env);
+        let kept = home.join("out/run-3/app");
+        assert_eq!(copies.len(), 2);
+        for item in &copies {
+            let note = item.note.clone().unwrap();
+            assert!(note.starts_with(&tilde(&kept)), "{note}");
+        }
+        let items = later("series", &mut env);
+        let busy = |label: &str| by_label(&items, label).busy.clone();
+        assert_eq!(items.len(), 2);
+        assert_eq!(busy("run-2  1 of 3"), None);
         assert_eq!(
             busy("run-3  1 of 3").as_deref(),
-            Some("it is the newest of 3 folders")
+            Some("the copy of app that stays is in it")
         );
     }
 
