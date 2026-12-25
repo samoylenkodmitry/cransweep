@@ -90,10 +90,20 @@ fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progres
                 remove(path, progress, report, &mut failures);
             }
         }
-        Action::RemoveWorktree { path } => {
+        Action::RemoveWorktree { path } | Action::RemoveClone { path, .. } => {
+            let kept = match action {
+                Action::RemoveClone { kept, .. } => Some(kept.as_path()),
+                _ => None,
+            };
+            if let Some(kept) = kept
+                && !still_there(kept, path.join(".git").exists())
+            {
+                failures.push(format!("{} is gone", fsutil::tilde(kept)));
+                return failures;
+            }
             // Other deletes can run for minutes between the scan and here.
             let repositories = fsutil::measure(path).repositories;
-            if let Some(reason) = checkout::review(path, &repositories, None).blocker {
+            if let Some(reason) = checkout::review(path, &repositories, kept).blocker {
                 failures.push(format!("it stays, {reason}"));
                 return failures;
             }
@@ -116,17 +126,6 @@ fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progres
                     log::warn!("cransweep: git keeps the record of {folder}");
                 }
             }
-        }
-        Action::RemoveClone { path, kept } => {
-            if !kept.join(".git").is_dir() {
-                failures.push(format!("{} is gone", fsutil::tilde(kept)));
-                return failures;
-            }
-            if let Some(reason) = checkout::review_now(path, Some(kept)).blocker {
-                failures.push(format!("it stays, {reason}"));
-                return failures;
-            }
-            remove(path, progress, report, &mut failures);
         }
         Action::Run(command) => {
             let Some((program, args)) = command.split_first() else {
@@ -351,6 +350,15 @@ fn unlock(path: &Path) {
         .output();
 }
 
+// Whether the other clone or copy is where the scan saw it.
+fn still_there(kept: &Path, clone: bool) -> bool {
+    if clone {
+        kept.join(".git").is_dir()
+    } else {
+        fs::read_dir(kept).is_ok_and(|mut entries| entries.next().is_some())
+    }
+}
+
 /// Refuses a path that is not deep inside the home folder or the per-user
 /// temporary folders, so a wrong rule can't delete a whole folder tree:
 /// three levels below home, two inside a hidden folder of home, four below
@@ -548,6 +556,31 @@ mod tests {
         assert_eq!(outcome.deleted, 1, "{:?}", outcome.errors);
         assert!(!copy.exists());
         assert!(fixture.repo.join("Cargo.toml").exists());
+    }
+
+    #[test]
+    fn a_copy_goes_only_while_the_other_one_exists() {
+        let dir = scratch("copy");
+        let (copy, kept) = (dir.join("out/copy"), dir.join("out/kept"));
+        fs::create_dir_all(&copy).unwrap();
+        fs::write(copy.join("main.rs"), b"fn main() {}").unwrap();
+        let delete = || {
+            nuke(
+                &[item(Action::RemoveClone {
+                    path: copy.clone(),
+                    kept: kept.clone(),
+                })],
+                &mut |_| {},
+            )
+        };
+        assert_eq!(delete().deleted, 0);
+        fs::create_dir_all(&kept).unwrap();
+        assert_eq!(delete().deleted, 0);
+        assert!(copy.join("main.rs").exists());
+        fs::write(kept.join("main.rs"), b"fn main() {}").unwrap();
+        assert_eq!(delete().deleted, 1);
+        assert!(!copy.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

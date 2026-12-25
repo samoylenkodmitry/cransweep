@@ -54,8 +54,9 @@ pub enum Action {
     /// records of these worktrees in their repositories. The delete asks git
     /// once more whether work would be lost.
     RemoveWorktree { path: PathBuf },
-    /// Deletes a clone of a repository that has another clone, `kept`. The
-    /// delete asks git once more whether work would be lost.
+    /// Deletes a clone of a repository that has another clone, `kept`, or a
+    /// copy of the project in `kept`. The delete asks git once more whether
+    /// work would be lost.
     RemoveClone { path: PathBuf, kept: PathBuf },
     /// Runs a program with its arguments: the tool that owns the data
     /// deletes it, so its own records stay right.

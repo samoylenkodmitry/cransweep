@@ -214,15 +214,24 @@ pub fn is_mount(path: &Path, meta: &fs::Metadata) -> bool {
 
 /// The subfolders of `dir`, sorted by name.
 pub fn subdirs(dir: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.path())
-        .collect();
-    found.sort();
-    found
+    entries(dir).0
+}
+
+/// The subfolders and the files of `dir`, both sorted by name. Symbolic
+/// links are neither.
+pub fn entries(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => folders.push(entry.path()),
+            Ok(kind) if kind.is_file() => files.push(entry.path()),
+            _ => {}
+        }
+    }
+    folders.sort();
+    files.sort();
+    (folders, files)
 }
 
 /// Runs `work` on each of `items` on a few threads and keeps their order.

@@ -11,6 +11,7 @@ pub mod icons;
 pub mod list;
 pub mod model;
 pub mod nuke;
+pub mod repeats;
 pub mod rules;
 pub mod store;
 pub mod ui;

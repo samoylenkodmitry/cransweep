@@ -12,6 +12,7 @@ use crate::fsutil::{self, Process, Size, name, output, subdirs, tilde};
 use crate::icons;
 use crate::model::{Action, Category, Item};
 use crate::nuke;
+use crate::repeats::{self, ProjectCopy, Series};
 
 /// What the rules read once per scan.
 pub struct Env {
@@ -33,7 +34,7 @@ impl Env {
     }
 
     // The projects under home. The first rule that asks walks the folders.
-    fn tree(&self) -> &Tree {
+    pub(crate) fn tree(&self) -> &Tree {
         self.tree.get_or_init(|| Tree::walk(&self.home))
     }
 
@@ -73,7 +74,7 @@ impl Env {
 
     // Why `dir` is in use: a process works in it, runs from it or names a
     // path in it.
-    fn used_by(&self, dir: &Path) -> Option<String> {
+    pub(crate) fn used_by(&self, dir: &Path) -> Option<String> {
         if self.processes.is_empty() {
             return Some("the list of processes is not known".to_owned());
         }
@@ -242,6 +243,34 @@ pub const RULES: &[Rule] = &[
         min_bytes: 0,
         asks_git: true,
         find: clones,
+    },
+    Rule {
+        id: "copies",
+        title: "Copies of projects",
+        category: Category::Checkouts,
+        icon: icons::COPY,
+        about: "Projects outside git where half of the files or more are the same as in another \
+                folder, such as the source that a test run copied. The clone stays. Without a \
+                clone the newest copy stays. None has a tick, so pick the ones you no longer \
+                need.",
+        fresh_for: Some(Duration::from_secs(24 * 3_600)),
+        min_bytes: 20 * MB,
+        asks_git: true,
+        find: repeats::copies,
+    },
+    Rule {
+        id: "series",
+        title: "Series of folders",
+        category: Category::Builds,
+        icon: icons::LAYERS,
+        about: "Three or more folders or archives side by side whose names differ only in a \
+                date, a hash or a number, such as the output of each test run. The newest one \
+                stays. Each of the others can be the only copy of its files, so none has a tick. In a checkout \
+                only folders that git ignores count.",
+        fresh_for: Some(Duration::from_secs(24 * 3_600)),
+        min_bytes: 10 * MB,
+        asks_git: true,
+        find: repeats::series,
     },
     Rule {
         id: "agent-scratch",
@@ -470,15 +499,16 @@ const SKIP_AT_HOME: &[&str] = &[
     "go",
 ];
 const HIDDEN_ALLOWED: &[&str] = &[".codex", ".gemini", ".claude", ".worktrees"];
+const AGENT_FOLDERS: &[&str] = &[".codex", ".gemini", ".claude"];
 const SKIP_ANYWHERE: &[&str] = &["node_modules", ".git", ".svn", ".hg"];
 const MAX_DEPTH: usize = 8;
 
 // A folder with a `.git` entry.
-struct Checkout {
-    path: PathBuf,
-    kind: Kind,
+pub(crate) struct Checkout {
+    pub(crate) path: PathBuf,
+    pub(crate) kind: Kind,
     /// Another checkout holds it.
-    nested: bool,
+    pub(crate) nested: bool,
 }
 
 struct Build {
@@ -490,10 +520,15 @@ struct Build {
 }
 
 // What the walk of the home folder found.
-struct Tree {
+pub(crate) struct Tree {
     builds: Vec<Build>,
-    checkouts: Vec<Checkout>,
-    /// The size of each build folder, measured by the first rule that asks.
+    pub(crate) checkouts: Vec<Checkout>,
+    /// The folders with a project that are in no checkout.
+    pub(crate) projects: Vec<PathBuf>,
+    pub(crate) series: Vec<Series>,
+    pub(crate) copies: OnceLock<Vec<ProjectCopy>>,
+    /// The size of each build folder and of each member of a series, measured
+    /// by the first rule that asks.
     sizes: HashMap<PathBuf, OnceLock<Size>>,
 }
 
@@ -501,6 +536,8 @@ impl Tree {
     fn walk(home: &Path) -> Self {
         let mut builds = Vec::new();
         let mut checkouts = Vec::new();
+        let mut projects = Vec::new();
+        let mut series = Vec::new();
         let mut stack = vec![(home.to_path_buf(), 0usize, false)];
         while let Some((dir, depth, nested)) = stack.pop() {
             // A home folder in git, for dotfiles, is no project.
@@ -517,7 +554,19 @@ impl Tree {
                     nested,
                 });
             }
-            for child in subdirs(&dir) {
+            let (folders, files) = fsutil::entries(&dir);
+            // The chats and files of agents can have no copy.
+            let repeats = depth > 0
+                && !dir
+                    .strip_prefix(home)
+                    .unwrap_or(&dir)
+                    .components()
+                    .any(|part| AGENT_FOLDERS.iter().any(|agent| part.as_os_str() == *agent));
+            if repeats && !inside && repeats::is_project(&files, &folders) {
+                projects.push(dir.clone());
+            }
+            let mut siblings = Vec::new();
+            for child in folders {
                 let child_name = name(&child);
                 let kind = build_kind(&dir, &child_name)
                     .or_else(|| is_cargo_output(&child).then_some(CARGO_OUTPUT));
@@ -537,24 +586,38 @@ impl Tree {
                     continue;
                 }
                 if child_name.starts_with('.') && !HIDDEN_ALLOWED.contains(&child_name.as_str()) {
+                    // Such as the work folders of agents in a checkout.
+                    if repeats && inside {
+                        let (folders, files) = fsutil::entries(&child);
+                        series.extend(repeats::series_in(&child, &folders, &files, inside));
+                    }
                     continue;
                 }
                 if child_name.ends_with(".app") || child_name.ends_with(".photoslibrary") {
                     continue;
                 }
+                siblings.push(child.clone());
                 if depth + 1 < MAX_DEPTH {
                     stack.push((child, depth + 1, inside));
                 }
+            }
+            if repeats {
+                series.extend(repeats::series_in(&dir, &siblings, &files, inside));
             }
         }
         checkouts.sort_by(|a, b| a.path.cmp(&b.path));
         let sizes = builds
             .iter()
-            .map(|build| (build.folder.clone(), OnceLock::new()))
+            .map(|build| &build.folder)
+            .chain(series.iter().flat_map(Series::folders))
+            .map(|folder| (folder.clone(), OnceLock::new()))
             .collect();
         Self {
             builds,
             checkouts,
+            projects,
+            series,
+            copies: OnceLock::new(),
             sizes,
         }
     }
@@ -668,7 +731,7 @@ pub fn build_kind(parent: &Path, child: &str) -> Option<&'static str> {
 /// Whether Cargo writes its output to `folder`, whatever its name is, such as
 /// the folder in `CARGO_TARGET_DIR`. Cargo puts both files in a target folder
 /// that it makes. It makes no tag in a folder that was there before.
-fn is_cargo_output(folder: &Path) -> bool {
+pub(crate) fn is_cargo_output(folder: &Path) -> bool {
     folder.join(".rustc_info.json").is_file()
         && fs::read_to_string(folder.join("CACHEDIR.TAG")).is_ok_and(|tag| {
             tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55")
@@ -2533,6 +2596,136 @@ mod tests {
         assert_eq!(
             items[0].busy.as_deref(),
             Some("another clone reads its objects")
+        );
+    }
+
+    // A project with `files` files. The text of each one starts with `text`.
+    fn project(folder: &Path, files: usize, text: &str) {
+        for part in ["src", "assets", "docs", "tests"] {
+            fs::create_dir_all(folder.join(part)).unwrap();
+            for number in 0..files / 4 {
+                let long = text.repeat(number + 1);
+                fs::write(folder.join(format!("{part}/{number}.txt")), long).unwrap();
+            }
+        }
+        fs::write(folder.join("Cargo.toml"), b"[package]\n").unwrap();
+        fs::write(folder.join("README.md"), text).unwrap();
+        fs::write(folder.join("assets/film"), vec![1; 24_000_000]).unwrap();
+    }
+
+    fn labels(items: &[Item]) -> Vec<String> {
+        let mut labels: Vec<String> = items.iter().map(|item| item.detail.clone()).collect();
+        labels.sort();
+        labels
+    }
+
+    #[test]
+    fn a_copy_of_a_clone_is_found_and_a_module_is_not() {
+        let fixture = Fixture::new("rule-copies");
+        let home = &fixture.root;
+        project(&fixture.repo, 40, "one");
+        checkout::tests::commit(&fixture.repo, "files");
+        let copy = home.join("out/run/app");
+        project(&copy, 40, "one");
+        fs::write(copy.join("src/3.txt"), b"changed").unwrap();
+        // The same names with other files, such as two modules of one project.
+        project(&home.join("code/other/module"), 40, "other");
+        let processes = vec![process("zsh", None)];
+        let items = later("copies", &mut env(home, processes.clone()));
+        assert_eq!(labels(&items), [tilde(&copy)]);
+        assert_eq!(items[0].busy, None);
+        assert!(items[0].optional);
+        assert_eq!(
+            items[0].action,
+            Action::RemoveClone {
+                path: copy.clone(),
+                kept: fixture.repo.clone()
+            }
+        );
+        let note = items[0].note.clone().unwrap();
+        assert!(note.contains("1 file differs or is only here"), "{note}");
+        // A copy with a change of today stays.
+        let now = env(home, processes.clone());
+        let items = crate::store::scan_rule(rule("copies").unwrap(), &now);
+        assert!(items[0].busy.as_deref().unwrap().starts_with("changed "));
+        // So does one with work that git has no copy of.
+        let inner = copy.join("vendor/lib");
+        fs::create_dir_all(&inner).unwrap();
+        checkout::tests::run(&inner, &["init", "-q"]);
+        checkout::tests::commit(&inner, "only here");
+        let items = later("copies", &mut env(home, processes));
+        assert!(items[0].busy.is_some(), "{items:#?}");
+    }
+
+    #[test]
+    fn the_newest_of_plain_copies_stays() {
+        let fixture = Fixture::new("rule-plain-copies");
+        let home = &fixture.root;
+        for label in ["first", "second", "third"] {
+            project(&home.join("runs").join(label).join("source"), 40, "same");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let items = later("copies", &mut env(home, vec![process("zsh", None)]));
+        let path = |label: &str| home.join("runs").join(label).join("source");
+        assert_eq!(
+            labels(&items),
+            [tilde(&path("first")), tilde(&path("second"))]
+        );
+        for item in &items {
+            let note = item.note.clone().unwrap();
+            assert!(
+                note.starts_with(&format!("{} stays.", tilde(&path("third")))),
+                "{note}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_series_keeps_its_newest_folder() {
+        let fixture = Fixture::new("rule-series");
+        let home = &fixture.root;
+        let repo = &fixture.repo;
+        let fill = |folder: PathBuf| {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("log"), vec![1; 12_000_000]).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        for number in 1..=3 {
+            fill(repo.join(format!("tracked-{number}")));
+        }
+        checkout::tests::commit(repo, "tracked");
+        fs::write(repo.join(".git/info/exclude"), "/runs\n/.work\n").unwrap();
+        for number in 1..=3 {
+            fill(repo.join(format!("runs/run-{number}")));
+            fill(repo.join(format!(".work/{number}")));
+            fill(repo.join(format!("new-{number}")));
+            // Numbers alone say nothing outside git.
+            fill(home.join(format!("film/work/{number}")));
+            fill(home.join(format!("{}/out/run-{number}", ".claude/x")));
+        }
+        let unsaved = repo.join("runs/run-2/checkout");
+        fs::create_dir_all(&unsaved).unwrap();
+        checkout::tests::run(&unsaved, &["init", "-q"]);
+        checkout::tests::commit(&unsaved, "only here");
+        fill(repo.join("runs/run-3"));
+        let items = later("series", &mut env(home, vec![process("zsh", None)]));
+        let mut expected: Vec<String> = (1..=3)
+            .flat_map(|number| {
+                [
+                    tilde(&repo.join(format!("runs/run-{number}"))),
+                    tilde(&repo.join(format!(".work/{number}"))),
+                ]
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(labels(&items), expected);
+        assert!(items.iter().all(|item| item.optional));
+        let busy = |label: &str| by_label(&items, label).busy.clone();
+        assert_eq!(busy("run-1  1 of 3"), None);
+        assert!(busy("run-2  1 of 3").is_some());
+        assert_eq!(
+            busy("run-3  1 of 3").as_deref(),
+            Some("it is the newest of 3 folders")
         );
     }
 
