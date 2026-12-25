@@ -80,6 +80,7 @@ fn check(robot: &Robot) -> Result<(), String> {
     }
     // The confirmation: open it on a card that has something to delete,
     // look at it, and back out. Delete is never pressed.
+    scroll_to_nuke(robot)?;
     if let Some((x, y, width, height, label)) = robot.find_text_by_prefix("Nuke ")? {
         println!("asking: {label}");
         robot.click(x + width / 2.0, y + height / 2.0)?;
@@ -105,6 +106,21 @@ fn check(robot: &Robot) -> Result<(), String> {
         save(robot, &format!("4-scrolled-{step}"))?;
     }
     Ok(())
+}
+
+// Scrolls until the first button that deletes is in the window, if there is one.
+fn scroll_to_nuke(robot: &Robot) -> Result<(), String> {
+    let bottom = cransweep::WINDOW.1 as f32 - 40.0;
+    robot.mouse_move(540.0, 600.0)?;
+    for _ in 0..60 {
+        let button = robot.find_text_by_prefix("Nuke ")?;
+        if button.is_none_or(|(_, y, ..)| y < bottom) {
+            return Ok(());
+        }
+        robot.mouse_scroll(0.0, -200.0)?;
+        robot.pump_frames(20)?;
+    }
+    Err("no scroll brings the button into the window".into())
 }
 
 fn main() -> anyhow::Result<()> {

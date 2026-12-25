@@ -1,6 +1,6 @@
 [package]
 name = "cransweep"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0 OR MIT"
@@ -8,12 +8,12 @@ description = "Finds the disk trash that comes back on a Mac and deletes it on r
 publish = false
 
 [dependencies]
-coroflow = "0.33.1"
-cranpose = "0.33.1"
-cranpose-core = "0.33.1"
-cranpose-coroflow = "0.33.1"
-cranpose-liquid = "0.33.1"
-cranpose-ui = "0.33.1"
+coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
+cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
+cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
+cranpose-coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
+cranpose-liquid = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
+cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
 env_logger = "0.11"
 libc = "0.2"
 log = "0.4"
@@ -43,10 +43,23 @@ harness = false
 required-features = ["desktop", "renderer-wgpu", "robot"]
 
 [[test]]
+name = "rows_robot"
+path = "tests/robots/rows.rs"
+harness = false
+required-features = ["desktop", "renderer-wgpu", "robot"]
+
+[[test]]
 name = "icon_robot"
 path = "tests/robots/icon.rs"
 harness = false
 required-features = ["desktop", "renderer-wgpu", "robot"]
+
+# Cranpose builds its forks of upstream crates from its own repository; a
+# commit of Cranpose that is not on crates.io needs them from the same commit.
+[patch.crates-io]
+cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
+cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
+cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
 
 [profile.release]
 codegen-units = 1
