@@ -682,8 +682,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 [[package]]
 name = "coroflow"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f2f4e59f764e0bfb28c1cb515081731f5bb1b41aa0267bcfe510325b1fc30c7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "futures-core",
  "log",
@@ -706,8 +705,7 @@ dependencies = [
 [[package]]
 name = "cranpose"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "893a7313a62c2b75e41d72530fa0dd14655be0cd55b93ba48b12377ddb3cdfe2"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -764,8 +762,7 @@ dependencies = [
 [[package]]
 name = "cranpose-animation"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c845cce20e86483abc3e34e97143c61652817e947ded701c1aa79773b829c191"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-core",
  "cranpose-ui-graphics",
@@ -774,8 +771,7 @@ dependencies = [
 [[package]]
 name = "cranpose-app-shell"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2967b2fe2129efc502d666204566ccc608766caba4930d4cfdc6683a8fb030b7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "arboard",
  "cranpose-core",
@@ -792,8 +788,7 @@ dependencies = [
 [[package]]
 name = "cranpose-capabilities"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2023fcfea99bd01c8581c03aaefbf7687c9f8f2624b9aa7ebc51473a1ebdecbd"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "fluent-syntax",
 ]
@@ -801,8 +796,7 @@ dependencies = [
 [[package]]
 name = "cranpose-core"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "705ca9154b6f38248802824c0150409281014b55db2c9c1ef4c0ee32e6e7a8dd"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "dispatch2",
  "event-listener",
@@ -823,8 +817,7 @@ dependencies = [
 [[package]]
 name = "cranpose-coroflow"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53c9d1d818910dcd616bd57754cdd7e33782a14db7679d01ea79d7cdd99cc8c5"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "coroflow",
  "cranpose-core",
@@ -836,8 +829,7 @@ dependencies = [
 [[package]]
 name = "cranpose-foundation"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ec7a040be9059d7149a5e98ceb9ae631e9c5c627abca09c3f393ef676504e1c"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-core",
  "cranpose-macros",
@@ -852,8 +844,7 @@ dependencies = [
 [[package]]
 name = "cranpose-gl-templates"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5c92a491bb9d796379d875f35c4c63856f0b3acbda525b9aebd1dbb957dd1ae"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-naga",
  "cranpose-shader-passes",
@@ -862,8 +853,7 @@ dependencies = [
 [[package]]
 name = "cranpose-liquid"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76aaeb46686a308868e71bccb92077e0ff3cb1eca9f9c28c9341cc0b8ab64bfa"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-animation",
  "cranpose-core",
@@ -879,8 +869,7 @@ dependencies = [
 [[package]]
 name = "cranpose-macros"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b04e3b60d68a83b74ad8b3d33d004c7d216e1940a287b3f461778de8be43dfa1"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -891,8 +880,7 @@ dependencies = [
 [[package]]
 name = "cranpose-naga"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fd3429912af435d9d84fd7b56953cfb425727750a53ae60af058ce555739f83"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -918,8 +906,7 @@ dependencies = [
 [[package]]
 name = "cranpose-platform-desktop-winit"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "089c7d95e264be7a7629dac7797ce96d7133eb2444d901c34413cddabd788c87"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-foundation",
  "cranpose-ui-graphics",
@@ -929,8 +916,7 @@ dependencies = [
 [[package]]
 name = "cranpose-render-common"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "851f53a2436c2c7455820f9e83601a7c8e7af957c273934623be4f23e2f8fccf"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",
@@ -948,8 +934,7 @@ dependencies = [
 [[package]]
 name = "cranpose-render-wgpu"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a7df3cd4271bf82a9b76863f89e01411e17675a02a5c2dff65fe82ee0a3e41e"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "bytemuck",
  "cranpose-core",
@@ -973,8 +958,7 @@ dependencies = [
 [[package]]
 name = "cranpose-runtime-std"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb7c954c2a689d0646e837b71fa7657f2c026b9e07fdf11a8a7047da31ab6251"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-core",
  "web-time",
@@ -983,8 +967,7 @@ dependencies = [
 [[package]]
 name = "cranpose-services"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b05bc469d35bbc9aa5b2b979ae942f4cd49654cdde7861146fcb1e8bddc57597"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-core",
  "cranpose-macros",
@@ -1018,17 +1001,16 @@ dependencies = [
 [[package]]
 name = "cranpose-shader-passes"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b12cb4c659fb8bd3fc1005d333fe7a43d022fd4943195e77f664f19d0f3fce76"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-naga",
+ "log",
 ]
 
 [[package]]
 name = "cranpose-shader-precompile"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f909da211953b69799dd4232ca3f85ea9c623305f23a41ae1df36892d4074df"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-gl-templates",
  "cranpose-naga",
@@ -1041,8 +1023,7 @@ dependencies = [
 [[package]]
 name = "cranpose-text"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a20c92fbebb72863927eba789c63c28f0e9f186e3e07bf3d354e7efa8e029dc4"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "ab_glyph_rasterizer",
  "compact_str",
@@ -1062,8 +1043,7 @@ dependencies = [
 [[package]]
 name = "cranpose-tiny-skia"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2951c6cd29617714e4dd72fc3733effe4e58485abb7084b9cc3b9511c764b37"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "arrayref",
  "arrayvec",
@@ -1076,8 +1056,7 @@ dependencies = [
 [[package]]
 name = "cranpose-ui"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c45c57bd05e2ea623f2e66da6a83dc4b59b4fe5174e6c65cf4a3cabecb1c1cb"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-animation",
  "cranpose-core",
@@ -1098,8 +1077,7 @@ dependencies = [
 [[package]]
 name = "cranpose-ui-graphics"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8ab5f1a8f838783dd00301b911a9f041d444a2c66a512767c69846a49e9d8b8"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "arrayvec",
  "bytemuck",
@@ -1112,8 +1090,7 @@ dependencies = [
 [[package]]
 name = "cranpose-ui-layout"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2736a23e1c3368fcbeffbfbed472b6ae5039fcc8ec1fdce4e1c222b587cfcc1"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-core",
  "cranpose-ui-graphics",
@@ -1121,9 +1098,8 @@ dependencies = [
 
 [[package]]
 name = "cranpose-wgpu"
-version = "31.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fb24d87900ab5a4637b96d912616a0b8217b85567b010ce33de1d34abecaa18"
+version = "31.0.3"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "arrayvec",
  "bitflags",
@@ -1152,8 +1128,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-core"
 version = "31.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae0d5ccf9c48ead727362ea2f04acacf64005cc25b85a1a141acf59f08521233"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -1189,8 +1164,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-core-deps-apple"
 version = "31.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50a109b0642cfa06141ac0b734ed1cd9a8886d3122711185d0c3a4f406ddbefe"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
@@ -1198,8 +1172,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-core-deps-emscripten"
 version = "31.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e27da2093ee0e3e262d6e9c02c4c3682255ae114b188fcb57eca2baa65aa1344"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
@@ -1207,8 +1180,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-core-deps-linux-android-bsd"
 version = "31.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62afd80e17f77d75d3f78a513cf9b5ab62fe7806aa37997b78798081c86c25ef"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
@@ -1216,8 +1188,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-core-deps-wasm"
 version = "31.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d967fd43aeef2b54e5653ac690d60b68874ff6251a55efee4f22065795f7236"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
@@ -1225,8 +1196,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-core-deps-windows"
 version = "31.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d40b689c5912facedc9e8185403eeab32aa9f4450be7c34e574b3d98168e2943"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
@@ -1234,8 +1204,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-hal"
 version = "31.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbacd5d857a15d0acc1980f8067ac1152f0d6cb4fcc01596eede872e9e4905fe"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -1291,8 +1260,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-naga-bridge"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b543edf1953cad932e4aaab7836616c755ac4dc9408f3727db5335ed26555f9f"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=9ff7b3a909c558f54c14f4832d8d8485b7a56463#9ff7b3a909c558f54c14f4832d8d8485b7a56463"
 dependencies = [
  "cranpose-naga",
  "wgpu-types",
@@ -1300,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "cransweep"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "coroflow",

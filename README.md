@@ -72,10 +72,11 @@ cargo run --release
 cargo test
 cargo test --test window_robot --features robot
 cargo test --test delete_robot --features robot
+cargo test --test rows_robot --features robot
 cargo test --test icon_robot --features robot
 ```
 
-The window robot opens a hidden window, waits for the scan, opens a card and saves pictures to `target/captures`. It never presses a delete button. The delete robot makes a scratch home folder with build folders and a Codex worktree, with a read-only folder and a locked file among them. It runs the window there with only the rules that look in the home folder (`CRANSWEEP_RULES=builds,codex-worktrees,worktrees`), presses Delete on three cards in a row and checks that the deletes run to the end. A worktree with a file that is not committed and one that is not merged must still be there. The icon robot draws `assets/icon.png` with Cranpose.
+The window robot opens a hidden window, waits for the scan, opens a card and saves pictures to `target/captures`. It never presses a delete button. The delete robot makes a scratch home folder with build folders and a Codex worktree, with a read-only folder and a locked file among them. It runs the window there with only the rules that look in the home folder (`CRANSWEEP_RULES=builds,codex-worktrees,worktrees`), presses Delete on three cards in a row and checks that the deletes run to the end. A worktree with a file that is not committed and one that is not merged must still be there. The rows robot opens a card with 130 rows, which is more than one GPU texture holds. It checks each row in the picture against the layout. `CRANPOSE_ROBOT_CAPTURE_SCALE=2` makes the pictures of the window and rows robots as sharp as on a Retina display. The icon robot draws `assets/icon.png` with Cranpose.
 
 CI runs the format check, Clippy and the unit tests on each push and pull request. The robots need a GPU and run only on a developer's Mac.
 
