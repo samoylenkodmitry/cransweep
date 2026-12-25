@@ -472,7 +472,8 @@ mod tests {
         let git = |args: &[&str]| {
             let status = Command::new("git")
                 .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                .args(["-c", "core.fsmonitor=false", "-C"])
+                .args(["-c", "core.fsmonitor=false"])
+                .args(["-c", "commit.gpgsign=false", "-C"])
                 .arg(&repo)
                 .args(args)
                 .output()
