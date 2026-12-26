@@ -8,12 +8,12 @@ description = "Finds the disk trash that comes back on a Mac and deletes it on r
 publish = false
 
 [dependencies]
-coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
-cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
-cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
-cranpose-coroflow = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
-cranpose-liquid = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
-cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
+coroflow = "0.34.0"
+cranpose = "0.34.0"
+cranpose-core = "0.34.0"
+cranpose-coroflow = "0.34.0"
+cranpose-liquid = "0.34.0"
+cranpose-ui = "0.34.0"
 env_logger = "0.11"
 libc = "0.2"
 log = "0.4"
@@ -53,13 +53,6 @@ name = "icon_robot"
 path = "tests/robots/icon.rs"
 harness = false
 required-features = ["desktop", "renderer-wgpu", "robot"]
-
-# Cranpose builds its forks of upstream crates from its own repository; a
-# commit of Cranpose that is not on crates.io needs them from the same commit.
-[patch.crates-io]
-cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
-cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
-cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "9ff7b3a909c558f54c14f4832d8d8485b7a56463" }
 
 [profile.release]
 codegen-units = 1
