@@ -1,8 +1,8 @@
 //! The state the window shows, and the scans and deletes that change it.
 //! Scans and deletes wait in one queue and run one after another on a
 //! thread of their own. They post what they do into a state flow, so the
-//! window shows each step. The walks for big files run beside the queue, as an
-//! attached disk can need minutes.
+//! window shows each step. The walks for big files and of attached disks run
+//! beside the queue, as a disk can need minutes.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -119,7 +119,7 @@ pub struct Message {
 pub struct AppState {
     pub found: BTreeMap<&'static str, Found>,
     pub scanning: bool,
-    /// The rules whose walk for big files runs beside the queue.
+    /// The rules whose walk runs beside the queue now.
     pub walking: BTreeSet<&'static str>,
     /// A scan the person asked for while a delete runs.
     pub scan_waits: bool,
@@ -468,7 +468,7 @@ impl Store {
         let walks: Vec<&'static Rule> = self
             .rules
             .iter()
-            .filter(|rule| rule.files() && !running.contains(rule.id))
+            .filter(|rule| rule.beside() && !running.contains(rule.id))
             .collect();
         self.state.update(|state| {
             let mut next = state.clone();
@@ -486,7 +486,7 @@ impl Store {
             std::thread::spawn(move || store.walk(rule, &env));
         }
         std::thread::scope(|scope| {
-            for rule in self.rules.iter().filter(|rule| !rule.files()) {
+            for rule in self.rules.iter().filter(|rule| !rule.beside()) {
                 let env = &env;
                 scope.spawn(move || self.post(rule, env, scan(rule, env)));
             }
@@ -501,11 +501,16 @@ impl Store {
         });
     }
 
-    // Finds the big files of `rule` beside the queue. A delete can run at the
-    // same time, so the files are looked at once more at the end.
+    // Finds the items of `rule` beside the queue. A delete can run at the same
+    // time, so what went away meanwhile gets no row.
     fn walk(&self, rule: &'static Rule, env: &Env) {
-        let found = (rule.find)(env);
-        self.post(rule, env, files::look_again(env, &found));
+        let mut scanned = scan(rule, env);
+        scanned.retain(|item| {
+            item.paths
+                .iter()
+                .all(|path| path.symlink_metadata().is_ok())
+        });
+        self.post(rule, env, scanned);
         self.state.update(|state| {
             let mut next = state.clone();
             next.walking.remove(rule.id);
@@ -546,14 +551,13 @@ impl Store {
         });
     }
 
-    // Scans `rule` again around a delete. The big files that the last scan
-    // found are looked at once more: a walk of a disk can take minutes.
+    // Scans `rule` again around a delete.
     fn scan_again(&self, rule: &'static Rule, env: &Env) -> Vec<Item> {
-        if !rule.files() {
+        if !rule.beside() {
             return scan(rule, env);
         }
         let found = self.state.value().found.get(rule.id).cloned();
-        files::look_again(env, &found.unwrap_or_default().scanned)
+        look_again(rule, env, &found.unwrap_or_default().scanned)
     }
 
     fn run_nuke(&self, rule: &'static Rule, asked: &[Asked], limit: Limit) {
@@ -704,7 +708,21 @@ fn scan(rule: &Rule, env: &Env) -> Vec<Item> {
     if rule.files() {
         return files::look_again(env, &found);
     }
-    fsutil::parallel(&found, |item| check(rule, env, item.clone()))
+    check_all(rule, env, &found)
+}
+
+// The items `known` of a rule that walks beside the queue, as they are now. A
+// walk of a disk can take minutes, so only the known paths are read.
+fn look_again(rule: &Rule, env: &Env, known: &[Item]) -> Vec<Item> {
+    if rule.files() {
+        return files::look_again(env, known);
+    }
+    let folders: Vec<PathBuf> = known.iter().flat_map(|item| item.paths.clone()).collect();
+    check_all(rule, env, &rules::disk_build_rows(env, &folders))
+}
+
+fn check_all(rule: &Rule, env: &Env, found: &[Item]) -> Vec<Item> {
+    fsutil::parallel(found, |item| check(rule, env, item.clone()))
 }
 
 // Measures `item` and says why it stays, when it does.

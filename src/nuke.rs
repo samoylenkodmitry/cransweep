@@ -166,6 +166,10 @@ fn run(
                 }
             }
         }
+        Action::RemoveBuild { path } => match guard_build(path) {
+            Ok(()) => clear(path, progress, report, &mut failures),
+            Err(error) => failures.push(error),
+        },
         Action::RemoveFile { path, seen } => {
             let result = guard_file(path).and_then(|()| remove_file(path, seen, progress, report));
             failures.extend(result.err());
@@ -215,11 +219,7 @@ fn remove_file(
     Ok(())
 }
 
-// Deletes `root` with everything under it, after the guard below. An entry
-// that can't be removed goes into `failures` and the rest still goes. A
-// folder without write or read permission inside `root` gets it first; a
-// file locked with the user immutable flag gets unlocked. The files of a
-// disk that is mounted at `root` or inside it stay.
+// Deletes `root` with everything under it, after the guard below.
 fn remove(
     root: &Path,
     progress: &mut Progress,
@@ -230,6 +230,20 @@ fn remove(
         failures.push(error);
         return;
     }
+    clear(root, progress, report, failures);
+}
+
+// Deletes `root` with everything under it. The caller asked a guard. An entry
+// that can't be removed goes into `failures` and the rest still goes. A
+// folder without write or read permission inside `root` gets it first; a
+// file locked with the user immutable flag gets unlocked. The files of a
+// disk that is mounted at `root` or inside it stay.
+fn clear(
+    root: &Path,
+    progress: &mut Progress,
+    report: &mut dyn FnMut(&Progress),
+    failures: &mut Vec<String>,
+) {
     let meta = match fs::symlink_metadata(root) {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return,
@@ -504,6 +518,20 @@ pub fn guard_file(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Refuses a path that is no build folder on an attached disk now. A folder on
+/// a disk goes only this way: `guard` allows none.
+pub fn guard_build(path: &Path) -> Result<(), String> {
+    let plain = path.is_absolute() && path.components().all(|part| part.as_os_str() != "..");
+    if plain && files::build_in_reach(path, &fsutil::home(), &disks::attached()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is no build folder on an attached disk",
+            path.display()
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,6 +800,21 @@ mod tests {
         assert!(!folder.join("file").exists());
         assert_eq!(outcome.deleted, 0);
         assert!(outcome.errors[0].contains("another disk is mounted"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_build_folder_goes_only_from_an_attached_disk() {
+        let dir = scratch("disk-build");
+        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        fs::write(dir.join("Cargo.toml"), b"[package]").unwrap();
+        let path = dir.join("target");
+        let outcome = nuke(&[item(Action::RemoveBuild { path })], &mut |_| {});
+        assert_eq!((outcome.deleted, outcome.freed), (0, 0));
+        assert!(outcome.errors[0].contains("no build folder on an attached disk"));
+        assert!(dir.join("target/debug").exists());
+        // The other deletes reach no disk.
+        assert!(guard(Path::new("/Volumes/Stick/code/app/target")).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

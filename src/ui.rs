@@ -15,6 +15,7 @@ use cranpose_liquid::prelude::*;
 use cranpose_ui::widgets::{FlowRow, FlowSpec, Icon};
 
 use crate::age;
+use crate::files;
 use crate::fsutil::{ago, bytes, tilde};
 use crate::history::Sample;
 use crate::icons;
@@ -303,6 +304,7 @@ fn Header(store: Handle<Arc<Store>>, state: Rc<AppState>) {
     let colors = liquid_colors();
     let scanning = state.scanning;
     let walking = !state.walking.is_empty();
+    let at_home = state.walking.contains(files::AT_HOME);
     let scanned_at = state.scanned_at;
     Row(
         Modifier::empty().fill_max_width(),
@@ -331,7 +333,8 @@ fn Header(store: Handle<Arc<Store>>, state: Rc<AppState>) {
                     );
                     let line = match (scanning, scanned_at) {
                         (true, _) => "Scanning the disk…".to_owned(),
-                        (false, Some(_)) if walking => "Looking for big files…".to_owned(),
+                        (false, Some(_)) if at_home => "Looking for big files…".to_owned(),
+                        (false, Some(_)) if walking => "Looking at attached disks…".to_owned(),
                         (false, Some(at)) => {
                             format!("Last scan {}", ago(SystemTime::now(), at))
                         }

@@ -27,6 +27,7 @@ pub struct Env {
     pub mounts: HashSet<PathBuf>,
     tree: OnceLock<Tree>,
     open_files: OnceLock<String>,
+    disks: OnceLock<Vec<files::Attached>>,
     /// The sizes that a rule measured to choose its items.
     measured: Mutex<HashMap<PathBuf, Size>>,
     /// Lines for the cards of the rules, such as a folder without permission.
@@ -46,6 +47,7 @@ impl Env {
                 .collect(),
             tree: OnceLock::new(),
             open_files: OnceLock::new(),
+            disks: OnceLock::new(),
             measured: Mutex::default(),
             told: Mutex::default(),
         }
@@ -102,6 +104,12 @@ impl Env {
     pub(crate) fn tree(&self) -> &Tree {
         self.tree
             .get_or_init(|| Tree::walk(&self.home, &self.mounts))
+    }
+
+    /// The attached disks. The first rule that asks walks them, and the others
+    /// wait for it.
+    pub(crate) fn disks(&self) -> &[files::Attached] {
+        self.disks.get_or_init(|| files::walk_disks(self))
     }
 
     /// The size of `path`. A build folder that several rules cover, such as
@@ -302,10 +310,15 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// Whether the items are big files of the person. Their walk runs beside
-    /// the other rules, and no button ticks them all.
+    /// Whether the items are big files of the person. No button ticks them all.
     pub fn files(&self) -> bool {
         self.category == Category::Files
+    }
+
+    /// Whether the walk of the rule runs beside the other rules: it can need
+    /// minutes.
+    pub fn beside(&self) -> bool {
+        self.files() || self.id == files::BUILDS
     }
 
     /// The items of `scanned` as the card lists them at the time `now` of the
@@ -353,6 +366,8 @@ impl PartialEq for Rule {
 
 const MB: u64 = 1_000_000;
 
+// A build that runs writes more often than this.
+const BUILDS_IN_USE: Duration = Duration::from_secs(20 * 60);
 // The limits that the slider replaces. Work on a checkout pauses for less
 // than a night.
 const CHECKOUTS_KEEP: Duration = Duration::from_secs(8 * 3_600);
@@ -368,10 +383,23 @@ pub const RULES: &[Rule] = &[
         about: "The build output of Cargo, Gradle, CMake, SwiftPM and Flutter projects, the \
                 import caches of Godot and npm packages. The next build makes them again \
                 and takes longer once.",
-        keeps: Keeps::InUse(Duration::from_secs(20 * 60)),
+        keeps: Keeps::InUse(BUILDS_IN_USE),
         min_bytes: 10 * MB,
         asks_git: true,
         find: builds,
+    },
+    Rule {
+        id: files::BUILDS,
+        title: "Build folders on attached disks",
+        category: Category::Builds,
+        icon: icons::DISK,
+        about: "The same build output on USB disks and other attached disks, also that of CI \
+                runners there. The next build makes it again and takes longer once. Cransweep \
+                never reads a network share, a disk image or a disk with backups of Time Machine.",
+        keeps: Keeps::InUse(BUILDS_IN_USE),
+        min_bytes: 10 * MB,
+        asks_git: true,
+        find: disk_builds,
     },
     Rule {
         id: "codex-worktrees",
@@ -626,8 +654,8 @@ pub const RULES: &[Rule] = &[
         icon: icons::DISK,
         about: "Files of 100 MB or more on USB disks and other attached disks that nothing \
                 changed or moved for long. macOS notes only some reads, so a file in use can \
-                have a row. Each can be the only copy, so none has a tick. Cransweep never reads a network share, a disk image or a disk with \
-                backups of Time Machine.",
+                have a row. Each can be the only copy, so none has a tick. Cransweep never reads a \
+                network share, a disk image or a disk with backups of Time Machine.",
         keeps: Keeps::Young(FILES_KEEP),
         min_bytes: 0,
         asks_git: false,
@@ -832,16 +860,70 @@ const GODOT_IMPORTS: &str = "Godot import cache";
 const CARGO_OUTPUT: &str = "Cargo output";
 
 fn builds(env: &Env) -> Vec<Item> {
-    fsutil::parallel(&env.tree().builds, |build| {
+    let builds: Vec<&Build> = env
+        .tree()
+        .builds
+        .iter()
+        .filter(|build| nuke::guard(&build.folder).is_ok())
+        .collect();
+    build_rows(env, "builds", &builds)
+}
+
+fn disk_builds(env: &Env) -> Vec<Item> {
+    disk_build_rows(env, &files::builds_on_disks(env))
+}
+
+/// The rows of those of `folders` on attached disks that hold build output now.
+pub(crate) fn disk_build_rows(env: &Env, folders: &[PathBuf]) -> Vec<Item> {
+    let builds: Vec<Build> = folders
+        .iter()
+        .filter_map(|folder| {
+            let project = folder.parent()?.to_path_buf();
+            Some(Build {
+                kind: build_output(folder)?,
+                in_git: project.ancestors().any(|dir| dir.join(".git").exists()),
+                folder: folder.clone(),
+                project,
+            })
+        })
+        .collect();
+    build_rows(env, files::BUILDS, &builds.iter().collect::<Vec<_>>())
+        .into_iter()
+        .map(|item| {
+            let folder = item.paths[0].clone();
+            let ci = used_by_ci(env, &folder);
+            Item {
+                action: Action::RemoveBuild { path: folder },
+                ..item.busy(ci)
+            }
+        })
+        .collect()
+}
+
+// Why a CI job can need the build folder: its own runner works, or any runner
+// does and the folder is in a shared cache.
+fn used_by_ci(env: &Env, folder: &Path) -> Option<String> {
+    let runner = folder
+        .ancestors()
+        .find(|dir| name(dir) == "_work")
+        .and_then(Path::parent);
+    if runner.is_some_and(|runner| env.used_by_job(runner)) {
+        return Some("its runner works".to_owned());
+    }
+    let shared = folder
+        .components()
+        .any(|part| part.as_os_str() == "ci-cache");
+    (shared && env.running("Runner.Worker")).then(|| "a CI job is running".to_owned())
+}
+
+fn build_rows(env: &Env, rule: &str, builds: &[&Build]) -> Vec<Item> {
+    fsutil::parallel(builds, |build| {
         let Build {
             folder,
             project,
             kind,
             in_git,
         } = build;
-        if nuke::guard(folder).is_err() {
-            return None;
-        }
         let state = git_state(project, &name(folder));
         if state == GitState::Tracked {
             return None;
@@ -849,7 +931,7 @@ fn builds(env: &Env) -> Vec<Item> {
         let editor =
             (*kind == GODOT_IMPORTS && env.running("Godot")).then(|| "Godot is running".to_owned());
         let item = Item::new(
-            "builds",
+            rule,
             &folder.to_string_lossy(),
             // The folder above such output is often no project.
             if *kind == CARGO_OUTPUT && name(folder) != "target" {
@@ -890,6 +972,15 @@ fn builds(env: &Env) -> Vec<Item> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// The kind of build output that `folder` holds, when it is a folder with some.
+pub fn build_output(folder: &Path) -> Option<&'static str> {
+    if !fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir()) {
+        return None;
+    }
+    build_kind(folder.parent()?, &name(folder))
+        .or_else(|| is_cargo_output(folder).then_some(CARGO_OUTPUT))
 }
 
 /// The build system whose output a folder named `child` in `parent` is.
@@ -2837,6 +2928,7 @@ pub(crate) mod tests {
             tree: OnceLock::new(),
             // One open file outside the folders of the tests.
             open_files: OnceLock::from("p1\ncEditor\nn/etc/hosts\n".to_owned()),
+            disks: OnceLock::new(),
             measured: Mutex::default(),
             told: Mutex::default(),
         }
@@ -3345,7 +3437,7 @@ pub(crate) mod tests {
     }
 
     // A target folder as Cargo leaves it.
-    fn cargo_output(folder: &Path) {
+    pub(crate) fn cargo_output(folder: &Path) {
         let tag = "Signature: 8a477f597d28d172789f06886806bc55\n\
                    # This file is a cache directory tag created by cargo.\n";
         for profile in ["debug", "aarch64-linux-android/release"] {
@@ -3416,6 +3508,45 @@ pub(crate) mod tests {
                 .busy
                 .is_some()
         );
+    }
+
+    #[test]
+    fn build_folders_on_a_disk_wait_for_the_runner_that_needs_them() {
+        let fixture = Fixture::new("disk-build-rows");
+        let checkout = fixture.repo.join("target");
+        let runner = fixture.root.join("runners/one");
+        let cache = fixture.root.join("ci-cache/app/targets/mac");
+        let job = runner.join("_work/app/out");
+        for folder in [&checkout, &cache, &job] {
+            cargo_output(folder);
+        }
+        fs::write(fixture.repo.join("Cargo.toml"), b"[package]\n").unwrap();
+        let gone = fixture.root.join("gone/target");
+        let folders = [checkout.clone(), cache, job, gone, fixture.repo.clone()];
+        let rows = |command: &str| {
+            let env = env(&fixture.root, vec![process(command, None)]);
+            let rows = disk_build_rows(&env, &folders);
+            assert_eq!(rows.len(), 3, "{rows:#?}");
+            rows
+        };
+        let busy = |command: &str| {
+            let state = |item: Item| item.busy.unwrap_or_default();
+            rows(command).into_iter().map(state).collect::<Vec<_>>()
+        };
+        let items = rows("zsh");
+        assert!(items.iter().all(|item| item.busy.is_none()), "{items:#?}");
+        // Only the output that git ignores in a checkout has a tick.
+        let ticks: Vec<bool> = items.iter().map(|item| !item.optional).collect();
+        assert_eq!(ticks, [true, false, false]);
+        assert_eq!(items[0].action, Action::RemoveBuild { path: checkout });
+        assert!(items[0].id.starts_with("disk-builds:"));
+        let worker = format!("{}/bin/Runner.Worker spawnclient", runner.display());
+        assert_eq!(
+            busy(&worker),
+            ["", "a CI job is running", "its runner works"]
+        );
+        let other = "/Users/me/two/bin/Runner.Worker spawnclient";
+        assert_eq!(busy(other), ["", "a CI job is running", ""]);
     }
 
     #[test]

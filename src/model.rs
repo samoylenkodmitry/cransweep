@@ -104,6 +104,8 @@ pub enum Action {
     /// copy of the project in `kept`. The delete asks git once more whether
     /// work would be lost.
     RemoveClone { path: PathBuf, kept: PathBuf },
+    /// Deletes a build folder on an attached disk, when it still is one.
+    RemoveBuild { path: PathBuf },
     /// Deletes one file of the person when it is still the one that the scan
     /// saw. A locked file stays.
     RemoveFile { path: PathBuf, seen: Stamp },
@@ -146,6 +148,7 @@ impl Item {
             Action::Remove(paths) => paths.clone(),
             Action::RemoveWorktree { path }
             | Action::RemoveClone { path, .. }
+            | Action::RemoveBuild { path }
             | Action::RemoveFile { path, .. } => vec![path.clone()],
             Action::Run(_) => Vec::new(),
         };
