@@ -362,8 +362,9 @@ fn still_there(kept: &Path, clone: bool) -> bool {
 /// Refuses a path that is not deep inside the home folder or the per-user
 /// temporary folders, so a wrong rule can't delete a whole folder tree:
 /// three levels below home, two inside a hidden folder of home, four below
-/// /private/var/folders, the session folders of Claude Code below
-/// /private/tmp and the other entries of /private/tmp.
+/// /private/var/folders, the entries of /private/tmp and those of the scratch
+/// folder of Claude Code in it. The scratch folder itself and the folders in
+/// it that hold sessions never go whole.
 pub fn guard(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err(format!("{} is not an absolute path", path.display()));
@@ -392,6 +393,7 @@ pub fn guard(path: &Path) -> Result<(), String> {
             matches!(depth(temp), Ok(below) if below >= 4)
                 || matches!(depth(temp_alias), Ok(below) if below >= 4)
                 || match depth(&scratch) {
+                    Ok(1) => !fsutil::holds_sessions(&fsutil::name(path), &home),
                     Ok(below) => below >= 2,
                     Err(_) => matches!(depth(Path::new(fsutil::SHARED_TEMP)), Ok(1..)),
                 }
@@ -433,7 +435,10 @@ mod tests {
         assert!(guard(Path::new("/private/var/folders/lk/abc")).is_err());
         let scratch = fsutil::claude_scratch();
         assert!(guard(&scratch.join("s/123")).is_ok());
+        assert!(guard(&scratch.join("tabin")).is_ok());
         assert!(guard(&scratch.join("s")).is_err());
+        assert!(guard(&scratch.join(fsutil::name(&home))).is_err());
+        assert!(guard(&scratch.join("-Users-me-projects-app")).is_err());
         assert!(guard(&scratch).is_err());
         assert!(guard(Path::new("/private/tmp/other")).is_ok());
         assert!(guard(Path::new("/private/tmp")).is_err());

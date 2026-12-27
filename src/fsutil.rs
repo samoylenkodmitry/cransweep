@@ -1,5 +1,6 @@
 //! Sizes on disk, running processes and small file helpers.
 
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,13 @@ pub fn claude_scratch() -> PathBuf {
     Path::new(SHARED_TEMP).join(format!("claude-{user}"))
 }
 
+/// Whether the entry `name` of the scratch folder of Claude Code holds one
+/// folder for each session: the entry of a project, whose name is its path
+/// with dashes, and those named `s` or after the home folder.
+pub fn holds_sessions(entry: &str, home: &Path) -> bool {
+    entry.starts_with('-') || entry == "s" || entry == name(home)
+}
+
 /// `path` with the home folder written as `~`.
 pub fn tilde(path: &Path) -> String {
     let home = home();
@@ -36,6 +44,17 @@ pub fn tilde(path: &Path) -> String {
 // `target/.rustc_info.json` each time it runs in the project, even for
 // `cargo metadata`. A change of them does not put a folder in use.
 const NOT_A_CHANGE: [&str; 1] = [".rustc_info.json"];
+
+// What `git status` writes in a `.git` folder: the index with new times and
+// the files of the monitor daemon. A commit, a checkout or a fetch also
+// writes other files there.
+const NOT_A_CHANGE_IN_GIT: [&str; 4] = ["index", MONITOR_FOLDER, "cookies", MONITOR_SOCKET];
+const MONITOR_FOLDER: &str = "fsmonitor--daemon";
+/// The socket of the daemon that git starts for a checkout when
+/// `core.fsmonitor` is set. The daemon runs for weeks and ends when its
+/// checkout goes.
+const MONITOR_SOCKET: &str = "fsmonitor--daemon.ipc";
+const MONITOR_COMMAND: &str = "fsmonitor--daemon run";
 
 /// What one walk of a folder finds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -107,7 +126,7 @@ pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size 
                 continue;
             }
             has_git |= entry_name == ".git";
-            size.socket |= meta.file_type().is_socket();
+            size.socket |= meta.file_type().is_socket() && entry_name != MONITOR_SOCKET;
             if entry_name == "HEAD" || entry_name == "objects" || entry_name == "refs" {
                 bare += 1;
             }
@@ -124,9 +143,12 @@ pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size 
                 meta.nlink().max(1)
             };
             size.bytes += meta.blocks() * 512 / names;
+            let by_tool = NOT_A_CHANGE.iter().any(|name| entry_name == *name)
+                || (entry_name == ".git" && meta.is_dir())
+                || (in_git && NOT_A_CHANGE_IN_GIT.iter().any(|name| entry_name == *name));
             if let Ok(modified) = meta.modified()
                 && size.newest.is_none_or(|known| modified > known)
-                && !NOT_A_CHANGE.iter().any(|name| entry_name == *name)
+                && !by_tool
             {
                 size.newest = Some(modified);
             }
@@ -284,9 +306,59 @@ pub fn output(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&result.stdout).into_owned())
 }
 
+/// The open files of all processes, as `lsof` writes them: a line with `c`
+/// and the name of a program, then a line with `n` and the path of each of
+/// its files. An app can hold a file open for days. `lsof` fails for the
+/// processes of other users and still tells the rest. The programs that
+/// Cransweep runs are left out: its other rules ask git about the same
+/// folders at this moment. So are the monitor daemons of git, which keep
+/// each checkout open that somebody ever asked for its status.
+pub fn open_files(processes: &[Process]) -> String {
+    let monitors: &HashSet<String> = &processes
+        .iter()
+        .filter(|process| process.command.contains(MONITOR_COMMAND))
+        .map(|process| format!("p{}", process.pid))
+        .collect();
+    Command::new("lsof")
+        .args(["-w", "-n", "-P", "-F", "cnR"])
+        .output()
+        .map(|result| {
+            without_helpers(
+                &String::from_utf8_lossy(&result.stdout),
+                std::process::id(),
+                monitors,
+            )
+        })
+        .unwrap_or_default()
+}
+
+// The part of the `lsof` text `open` that is not about the process `parent`,
+// its children and the `monitors`. A process starts with a line `p` and its
+// number. The line `R` with the number of its parent follows.
+fn without_helpers(open: &str, parent: u32, monitors: &HashSet<String>) -> String {
+    let (own, child) = (format!("p{parent}"), format!("R{parent}"));
+    let mut kept = String::new();
+    let mut process: Vec<&str> = Vec::new();
+    let mut lines = open.lines().peekable();
+    while let Some(line) = lines.next() {
+        process.push(line);
+        if lines.peek().is_none_or(|next| next.starts_with('p')) {
+            if process[0] != own
+                && !process.contains(&child.as_str())
+                && !monitors.contains(process[0])
+            {
+                kept.extend(process.iter().flat_map(|line| [line, "\n"]));
+            }
+            process.clear();
+        }
+    }
+    kept
+}
+
 /// A process seen at the start of a scan.
 #[derive(Clone, Debug)]
 pub struct Process {
+    pub pid: u32,
     pub started: SystemTime,
     pub command: String,
     /// The folder the process works in, when macOS tells it.
@@ -312,6 +384,7 @@ pub fn processes(now: SystemTime) -> Vec<Process> {
             let (elapsed, command) = line.trim_start().split_once(' ')?;
             let seconds = elapsed_seconds(elapsed)?;
             Some(Process {
+                pid: pid.parse().ok()?,
                 started: now - Duration::from_secs(seconds),
                 command: command.trim().to_owned(),
                 folder: pid.parse().ok().and_then(working_folder),
@@ -479,6 +552,62 @@ mod tests {
                 .iter()
                 .any(|process| process.folder.is_some())
         );
+    }
+
+    #[test]
+    fn git_status_is_not_a_change() {
+        let dir = std::env::temp_dir().join(format!("cransweep-status-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let git = dir.join("app/.git");
+        fs::create_dir_all(git.join("fsmonitor--daemon/cookies")).unwrap();
+        for file in ["index", "HEAD"] {
+            fs::write(git.join(file), b"x").unwrap();
+        }
+        fs::write(dir.join("app/main.rs"), b"x").unwrap();
+        // The path of a socket has room for 104 bytes only.
+        let socket = std::env::temp_dir().join(format!("cs-git-{}", std::process::id()));
+        let _daemon = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        fs::rename(&socket, git.join(MONITOR_SOCKET)).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3_600);
+        let age = |path: PathBuf| fs::File::open(path).unwrap().set_modified(old).unwrap();
+        for path in ["app/main.rs", "app/.git/HEAD", "app", ""] {
+            age(dir.join(path));
+        }
+        let size = measure(&dir);
+        assert_eq!(size.newest, Some(old));
+        assert!(!size.socket);
+        // A commit writes more than the index.
+        fs::create_dir_all(git.join("logs")).unwrap();
+        fs::write(git.join("logs/HEAD"), b"x").unwrap();
+        assert!(measure(&dir).newest > Some(old));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn own_programs_do_not_use_a_folder() {
+        let open = "p10\nR1\nczsh\nfcwd\nn/a\np20\nR10\ncgit\nn/b\np30\nR2\ncgit\nn/c\n";
+        assert_eq!(
+            without_helpers(open, 10, &HashSet::new()),
+            "p30\nR2\ncgit\nn/c\n",
+            "the process and its child are left out"
+        );
+        assert_eq!(without_helpers(open, 99, &HashSet::new()), open);
+        let monitors = HashSet::from(["p40".to_owned()]);
+        let daemon = format!("p40\nR1\ncgit\nn/b\n{open}");
+        assert_eq!(without_helpers(&daemon, 99, &monitors), open);
+        // A child of this test that waits in a folder.
+        let folder = std::env::temp_dir().canonicalize().unwrap();
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .current_dir(&folder)
+            .spawn()
+            .unwrap();
+        let all = output("lsof", &["-p", &child.id().to_string(), "-F", "cnR"]).unwrap();
+        let left = without_helpers(&all, std::process::id(), &HashSet::new());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(all.contains(&format!("n{}", folder.display())), "{all}");
+        assert_eq!(left, "");
     }
 
     #[test]
