@@ -26,18 +26,20 @@ Each kind of trash has a rule in `src/rules.rs`:
 | Old IDE versions | settings, plugins and logs of Android Studio and JetBrains versions that have a newer version and no installed app. They have no tick. | it changed in the last 7 days |
 | Xcode leftovers | DerivedData, compiled Clang modules, simulator runtimes without a simulator, data of deleted simulators, old device support. When macOS cannot list the simulators, all runtimes show without a tick. | Xcode runs |
 | Android SDK extras | NDKs and build tools older than the two newest, system images that no emulator uses | an emulator runs |
-| Big old files | files of 100 MB or more under the home folder that nothing changed, read, moved or copied for a month. They have no tick, and no button ticks them all. The next section says which folders have no row. | a program has it open, it is locked or you may not delete in its folder |
+| Big old files | files of 100 MB or more under the home folder that nothing changed, moved or copied for a month. They have no tick, and no button ticks them all. The next section says which folders have no row. | a program has it open, it is locked or you may not delete in its folder |
 | Big old files on attached disks | the same on USB disks, cards and other attached disks. The card tells the free space of each disk. | the same |
 
 ## What counts as old
 
 The slider at the top of the window sets how long something must be untouched to count as old. Its scale is logarithmic and goes from 5 minutes to 5 years. Until you move it, each card has its own limit: 8 hours for checkouts, a day for agent scratch folders, temporary files and series of folders, a month for big files. A move sets one limit for all of them. "Use own limits" gives each card its own limit back. The table names these own limits.
 
-The cards follow the slider at once, as a scan keeps what it found at any age. Cransweep saves the limit, and `--list` uses it too. A delete works with the limit that you saw when you pressed the button. Build folders, caches and toolchains use a date only to see whether something works with them now, so the slider does not move their limits.
+The cards follow the slider at once, as a scan keeps what it found at any age. Cransweep saves the limit, and `--list` uses it too. A delete works with the limit and the scan that you saw when you pressed the button, so nothing that got old later goes with it. Below the own limit of a card the slider adds rows without a tick, as a pause of minutes does not tell that the work ended. Build folders, caches and toolchains use a date only to see whether something works with them now, so the slider does not move their limits.
 
 ## Big old files
 
-The age of a file is the newest of its change, its last read and the date of its entry in the file system. A film from an old archive has old dates, but its entry is new, so the file is young on the day when you unpack it.
+The age of a file is the newest of its change, its access date and the date of its entry in the file system. A film from an old archive has old dates, but its entry is new, so the file is young on the day when you unpack it.
+
+macOS moves the access date only for some reads. When a program reads a file each day without a change of it, the date can stay where it is. So a file in use can have a row. Look at the name before you tick it.
 
 These have no row:
 

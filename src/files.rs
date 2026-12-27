@@ -427,9 +427,11 @@ fn item(rule: &str, path: PathBuf, meta: &fs::Metadata) -> Item {
     item
 }
 
-// The last time that something wrote, read, moved or copied the file. A file
-// from an old archive keeps its old dates, but the date of its entry in the
-// file system is new.
+// The last known use of the file. A file from an old archive keeps its old
+// dates, but the date of its entry in the file system is new. macOS moves the
+// access date only when it is older than the change of the file, or when a
+// program maps the file into memory. So a file that a program reads each day
+// can look old.
 fn last_touch(meta: &fs::Metadata) -> Option<SystemTime> {
     let entry = u64::try_from(meta.ctime())
         .ok()

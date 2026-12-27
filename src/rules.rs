@@ -310,20 +310,26 @@ impl Rule {
 
     /// The items of `scanned` as the card lists them at the time `now` of the
     /// scan, the largest first. Without `age` the limit is that of the rule.
-    /// A young item stays, or has no row when it is a loose one.
+    /// A young item stays, or has no row when it is a loose one. An item that is
+    /// old only because the slider says so has no tick: a pause of minutes does
+    /// not tell that the work on it ended.
     pub fn listed(&self, scanned: &[Item], now: SystemTime, age: Option<Duration>) -> Vec<Item> {
         let mut items = match self.keeps {
             Keeps::Nothing | Keeps::InUse(_) => scanned.to_vec(),
             Keeps::Young(own) => {
                 let limit = age.unwrap_or(own);
-                let young = |item: &Item| {
+                let young = |item: &Item, limit| {
                     item.newest
                         .filter(|newest| fsutil::younger(now, *newest, limit))
                 };
-                let kept = scanned.iter().filter_map(|item| match young(item) {
-                    Some(_) if item.loose => None,
-                    Some(newest) => Some(item.clone().busy(Some(changed(now, newest)))),
-                    None => Some(item.clone()),
+                let kept = scanned.iter().filter_map(|item| {
+                    let mut item = item.clone();
+                    match young(&item, limit) {
+                        Some(_) if item.loose => return None,
+                        Some(newest) => item = item.busy(Some(changed(now, newest))),
+                        None => item.optional |= young(&item, own).is_some(),
+                    }
+                    Some(item)
                 });
                 temp_rows(self.id, kept.collect())
             }
@@ -604,10 +610,10 @@ pub const RULES: &[Rule] = &[
         title: "Big old files",
         category: Category::Files,
         icon: icons::HISTORY,
-        about: "Files of 100 MB or more in your folders that nothing changed, read or moved for \
-                long. Each can be the only copy, so none has a tick. The data of apps, the \
-                libraries of Photos and other apps, git repositories and build folders have \
-                no row.",
+        about: "Files of 100 MB or more in your folders that nothing changed or moved for long. \
+                macOS notes only some reads, so a file in use can have a row. Each can be the \
+                only copy, so none has a tick. The data of apps, the libraries of Photos and \
+                other apps, git repositories and build folders have no row.",
         keeps: Keeps::Young(FILES_KEEP),
         min_bytes: 0,
         asks_git: false,
@@ -619,8 +625,8 @@ pub const RULES: &[Rule] = &[
         category: Category::Files,
         icon: icons::DISK,
         about: "Files of 100 MB or more on USB disks and other attached disks that nothing \
-                changed, read or moved for long. Each can be the only copy, so none has a \
-                tick. Cransweep never reads a network share, a disk image or a disk with \
+                changed or moved for long. macOS notes only some reads, so a file in use can \
+                have a row. Each can be the only copy, so none has a tick. Cransweep never reads a network share, a disk image or a disk with \
                 backups of Time Machine.",
         keeps: Keeps::Young(FILES_KEEP),
         min_bytes: 0,
@@ -1380,12 +1386,14 @@ fn temp_rows(rule: &str, items: Vec<Item>) -> Vec<Item> {
 fn one_row(rule: &str, key: &Path, label: String, root: &Path, members: Vec<Item>) -> Item {
     let bytes = members.iter().map(|item| item.bytes).sum();
     let newest = members.iter().filter_map(|item| item.newest).max();
+    let optional = members.iter().any(|item| item.optional);
     let paths = members.into_iter().flat_map(|item| item.paths).collect();
     let row = Item::new(rule, &key.to_string_lossy(), label, Action::Remove(paths))
         .with_detail(tilde(root));
     Item {
         bytes,
         newest,
+        optional,
         ..row
     }
 }
@@ -2733,6 +2741,9 @@ pub(crate) mod tests {
         let items = entries(&env, None);
         let labels = |items: &[Item]| items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
         assert_eq!(labels(&short), labels(&items));
+        // Only the own limit of the card gives a tick.
+        assert!(short.iter().all(|item| item.optional), "{short:#?}");
+        assert!(items.iter().any(|item| !item.optional), "{items:#?}");
         assert_eq!(items.len(), 3, "{items:#?}");
         let small = by_label(&items, "2 smaller entries of the temporary folder");
         let mut paths = small.paths.clone();
@@ -2874,14 +2885,15 @@ pub(crate) mod tests {
             let age = age.map(Duration::from_secs);
             let items = crate::store::scan_rule(rule(id).unwrap(), &env, age);
             assert_eq!(items.len(), 1, "{items:#?}");
-            items[0].busy.clone()
+            (items[0].busy.clone(), items[0].optional)
         };
-        let young = Some("changed 1 h ago".to_owned());
+        let young = (Some("changed 1 h ago".to_owned()), false);
         assert_eq!(busy("worktrees", None), young);
-        assert_eq!(busy("worktrees", Some(30 * 60)), None);
+        // It can go, but an hour of rest gives a merged worktree no tick.
+        assert_eq!(busy("worktrees", Some(30 * 60)), (None, true));
         assert_eq!(busy("worktrees", Some(365 * 86_400)), young);
-        assert_eq!(busy("builds", None), None);
-        assert_eq!(busy("builds", Some(365 * 86_400)), None);
+        assert_eq!(busy("builds", None), (None, false));
+        assert_eq!(busy("builds", Some(365 * 86_400)), (None, false));
     }
 
     fn by_label<'a>(items: &'a [Item], label: &str) -> &'a Item {
