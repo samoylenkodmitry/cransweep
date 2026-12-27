@@ -16,6 +16,7 @@ on:
       - "scripts/release-app.sh"
       - "scripts/bundle-macos.sh"
       - "scripts/bundle-linux.sh"
+      - "scripts/check-entry.sh"
 
 permissions:
   contents: read
@@ -126,7 +127,8 @@ jobs:
         run: |
           apt-get update
           # Cranpose optimizes its shaders with spirv-opt in a release build
-          apt-get install -y --no-install-recommends cmake clang pkg-config spirv-tools imagemagick
+          apt-get install -y --no-install-recommends cmake clang pkg-config spirv-tools imagemagick \
+            desktop-file-utils libglib2.0-bin
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -155,6 +157,9 @@ jobs:
           printf '%s\n' "$newest" GLIBC_2.35 | sort -VC
           # The text scan of an empty home folder proves that the binary starts
           HOME="$RUNNER_TEMP/empty-home" "$prefix/bin/cransweep" --list
+      - name: Check the menu entry
+        run: |
+          bash scripts/check-entry.sh "target/release/cransweep-$CRANSWEEP_VERSION-linux-x86_64.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: cransweep-linux
