@@ -14,6 +14,7 @@ use crate::files;
 use crate::fsutil;
 use crate::model::{Action, Item, Stamp};
 use crate::patch;
+use crate::system;
 
 /// What a delete did.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -197,7 +198,8 @@ fn run(
 }
 
 // Deletes the file `path` of the person when it is the one that `seen`
-// describes. A lock of Finder says that the file must stay, so it stays.
+// describes. A lock, such as that of Finder, says that the file must stay, so
+// it stays.
 fn remove_file(
     path: &Path,
     seen: &Stamp,
@@ -236,7 +238,7 @@ fn remove(
 // Deletes `root` with everything under it. The caller asked a guard. An entry
 // that can't be removed goes into `failures` and the rest still goes. A
 // folder without write or read permission inside `root` gets it first; a
-// file locked with the user immutable flag gets unlocked. The files of a
+// file locked by its owner gets unlocked. The files of a
 // disk that is mounted at `root` or inside it stay.
 fn clear(
     root: &Path,
@@ -332,7 +334,7 @@ fn clear(
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.dev() != device {
+            if meta.dev() != device || (meta.is_dir() && system::hidden_mount(&path)) {
                 failures.push(mounted(&path));
                 continue;
             }
@@ -378,7 +380,7 @@ fn mounted(path: &Path) -> String {
 const CARGO_MARKER: &str = ".cargo-ok";
 
 // Runs `op` on `path`. When the system refuses it, the folder that holds
-// `path` gets write permission and `path` loses the user immutable flag,
+// `path` gets write permission and `path` loses the lock of its owner,
 // then `op` runs once more. Folders outside `root` are never changed. An
 // entry that is already gone counts as removed.
 fn fix_and_retry(path: &Path, root: &Path, op: impl Fn() -> io::Result<()>) -> io::Result<()> {
@@ -394,9 +396,9 @@ fn fix_and_retry(path: &Path, root: &Path, op: impl Fn() -> io::Result<()>) -> i
         && parent.starts_with(root)
     {
         make_writable(parent);
-        unlock(parent);
+        system::unlock(parent);
     }
-    unlock(path);
+    system::unlock(path);
     match op() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -415,21 +417,6 @@ fn make_writable(dir: &Path) {
     }
 }
 
-// Clears the user immutable and append-only flags of `path`, if it has one.
-fn unlock(path: &Path) {
-    const LOCKS: u32 = libc::UF_IMMUTABLE | libc::UF_APPEND;
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return;
-    };
-    if std::os::darwin::fs::MetadataExt::st_flags(&meta) & LOCKS == 0 {
-        return;
-    }
-    let _ = Command::new("chflags")
-        .args(["-h", "nouchg,nouappnd"])
-        .arg(path)
-        .output();
-}
-
 // Whether the other clone or copy is where the scan saw it.
 fn still_there(kept: &Path, clone: bool) -> bool {
     if clone {
@@ -441,9 +428,9 @@ fn still_there(kept: &Path, clone: bool) -> bool {
 
 /// Refuses a path that is not deep inside the home folder or the per-user
 /// temporary folders, so a wrong rule can't delete a whole folder tree:
-/// three levels below home, two inside a hidden folder of home, four below
-/// /private/var/folders, the entries of /private/tmp and those of the scratch
-/// folder of Claude Code in it. The scratch folder itself and the folders in
+/// three levels below home, two inside a hidden folder of home, the entries of
+/// the shared temporary folder and those of the scratch folder of Claude Code
+/// in it. On a Mac that is also four levels below /private/var/folders. The scratch folder itself and the folders in
 /// it that hold sessions never go whole. The folder with the patches never
 /// goes, nor does a part of it.
 pub fn guard(path: &Path) -> Result<(), String> {
@@ -466,25 +453,18 @@ pub fn guard(path: &Path) -> Result<(), String> {
     };
     let allowed = match depth(&home) {
         // Two levels down only inside a hidden tool folder such as ~/.npm;
-        // ~/Library/Caches or ~/develop/projects never go whole.
+        // ~/Library/Caches, ~/.cache or ~/develop/projects never go whole.
         Ok(2) => path
             .strip_prefix(&home)
             .ok()
             .and_then(|rest| rest.components().next())
             .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with('.')),
         Ok(below_home) => below_home >= 3,
-        Err(_) => {
-            let temp = Path::new("/private/var/folders");
-            let temp_alias = Path::new("/var/folders");
-            let scratch = fsutil::claude_scratch();
-            matches!(depth(temp), Ok(below) if below >= 4)
-                || matches!(depth(temp_alias), Ok(below) if below >= 4)
-                || match depth(&scratch) {
-                    Ok(1) => !fsutil::holds_sessions(&fsutil::name(path), &home),
-                    Ok(below) => below >= 2,
-                    Err(_) => matches!(depth(Path::new(fsutil::SHARED_TEMP)), Ok(1..)),
-                }
-        }
+        Err(_) => match depth(&fsutil::claude_scratch()) {
+            Ok(1) => !fsutil::holds_sessions(&fsutil::name(path), &home),
+            Ok(below) => below >= 2,
+            Err(_) => system::in_temp(path),
+        },
     };
     if allowed {
         Ok(())
@@ -505,7 +485,7 @@ pub fn guard_file(path: &Path) -> Result<(), String> {
     let disks = if path.starts_with(&home) {
         Vec::new()
     } else {
-        disks::attached()
+        disks::holding(path)
     };
     let plain = path.is_absolute() && path.components().all(|part| part.as_os_str() != "..");
     if plain && files::in_reach(path, &home, &disks) {
@@ -522,7 +502,7 @@ pub fn guard_file(path: &Path) -> Result<(), String> {
 /// a disk goes only this way: `guard` allows none.
 pub fn guard_build(path: &Path) -> Result<(), String> {
     let plain = path.is_absolute() && path.components().all(|part| part.as_os_str() != "..");
-    if plain && files::build_in_reach(path, &fsutil::home(), &disks::attached()) {
+    if plain && files::build_in_reach(path, &fsutil::home(), &disks::holding(path)) {
         Ok(())
     } else {
         Err(format!(
@@ -555,16 +535,12 @@ mod tests {
         assert!(guard(&home.join("develop/projects")).is_err());
         assert!(guard(&home.join("Library/Caches")).is_err());
         assert!(guard(&home.join("Library/Caches/JetBrains")).is_ok());
+        assert!(guard(&home.join(".cache")).is_err());
         assert!(guard(&home.join(".npm/_cacache")).is_ok());
+        assert!(guard(&home.join("actions-runner-app/_work")).is_err());
+        assert!(guard(&home.join("actions-runner-app/_work/app")).is_ok());
         assert!(guard(&home.join("develop/../develop/x")).is_err());
         assert!(guard(&home.join("unmerged/app/copy")).is_err());
-        assert!(
-            guard(Path::new(
-                "/private/var/folders/lk/abc/X/com.google.Chrome.code_sign_clone/c1"
-            ))
-            .is_ok()
-        );
-        assert!(guard(Path::new("/private/var/folders/lk/abc")).is_err());
         let scratch = fsutil::claude_scratch();
         assert!(guard(&scratch.join("s/123")).is_ok());
         assert!(guard(&scratch.join("tabin")).is_ok());
@@ -572,9 +548,26 @@ mod tests {
         assert!(guard(&scratch.join(fsutil::name(&home))).is_err());
         assert!(guard(&scratch.join("-Users-me-projects-app")).is_err());
         assert!(guard(&scratch).is_err());
-        assert!(guard(Path::new("/private/tmp/other")).is_ok());
-        assert!(guard(Path::new("/private/tmp")).is_err());
-        assert!(guard(Path::new("/tmp/other")).is_err());
+        assert!(guard(&Path::new(system::SHARED_TEMP).join("other")).is_ok());
+        assert!(guard(Path::new(system::SHARED_TEMP)).is_err());
+        assert!(guard(Path::new("/tmp")).is_err());
+        let of_this_system = [
+            (
+                "/private/var/folders/lk/abc/X/com.google.Chrome.code_sign_clone/c1",
+                "macos",
+            ),
+            ("/private/tmp/other", "macos"),
+            ("/tmp/other", "linux"),
+            ("/var/tmp/other", "linux"),
+            ("/private/var/folders/lk/abc", "none"),
+            ("/var/tmp", "none"),
+            ("/var/log/journal/x", "none"),
+            ("/media/Stick/code/app/target", "none"),
+        ];
+        for (path, system) in of_this_system {
+            let allowed = system == std::env::consts::OS;
+            assert_eq!(guard(Path::new(path)).is_ok(), allowed, "{path}");
+        }
     }
 
     // A fresh folder under the per-user temporary folder, which the guard
@@ -595,7 +588,12 @@ mod tests {
         let home = fsutil::home();
         assert!(guard_file(&home.join("film.mov")).is_ok());
         assert!(guard_file(&home).is_err());
-        assert!(guard_file(&home.join("Library/film.mov")).is_err());
+        let of_apps = if cfg!(target_os = "macos") {
+            "Library/film.mov"
+        } else {
+            ".config/film.mov"
+        };
+        assert!(guard_file(&home.join(of_apps)).is_err());
         assert!(guard_file(&home.join("../film.mov")).is_err());
         assert!(guard_file(Path::new("film.mov")).is_err());
         assert!(guard_file(Path::new("/Applications/film.mov")).is_err());
@@ -619,16 +617,18 @@ mod tests {
         fs::write(&file, vec![2; 100_000]).unwrap();
         let stays = Err("it stays, it changed after the scan".to_owned());
         assert_eq!(remove(&seen), stays);
-        // A lock of Finder holds.
-        let lock = |flag: &str| {
-            let status = Command::new("chflags").arg(flag).arg(&file).status();
-            assert!(status.unwrap().success());
-        };
-        lock("uchg");
-        let now = Stamp::of(&fs::metadata(&file).unwrap());
-        assert!(remove(&now).unwrap_err().contains("not permitted"));
-        assert!(file.exists());
-        lock("nouchg");
+        // A lock of Finder holds. Only root can lock a file on Linux.
+        if cfg!(target_os = "macos") {
+            let lock = |flag: &str| {
+                let status = Command::new("chflags").arg(flag).arg(&file).status();
+                assert!(status.unwrap().success());
+            };
+            lock("uchg");
+            let now = Stamp::of(&fs::metadata(&file).unwrap());
+            assert!(remove(&now).unwrap_err().contains("not permitted"));
+            assert!(file.exists());
+            lock("nouchg");
+        }
         let now = Stamp::of(&fs::metadata(&file).unwrap());
         assert_eq!(remove(&now), Ok(()));
         assert!(!file.exists() && dir.join("first.mov").exists());
@@ -770,6 +770,51 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    // A bind mount keeps the device number, so only its folder tells it. The
+    // test starts itself again in a namespace where it may mount.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mounted_folder_keeps_its_files() {
+        const DIR: &str = "CRANSWEEP_TEST_MOUNT";
+        const SCRIPT: &str = "mount --bind \"$1\" \"$2\" && exec \"$3\" --exact \
+                              nuke::tests::a_mounted_folder_keeps_its_files";
+        if let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) {
+            let folder = dir.join("session");
+            let volume = folder.join("deep/volume");
+            assert_eq!(
+                fs::metadata(&volume).unwrap().dev(),
+                fs::metadata(&folder).unwrap().dev()
+            );
+            assert_eq!(fsutil::measure(&folder).mount, Some(volume.clone()));
+            let paths = vec![folder.clone(), volume.clone()];
+            let outcome = nuke(&[item(Action::Remove(paths))], &mut |_| {});
+            assert!(volume.join("photo").exists(), "the delete went into it");
+            assert!(!folder.join("file").exists());
+            assert_eq!(outcome.deleted, 0);
+            assert!(outcome.errors[0].contains("another disk is mounted"));
+            return;
+        }
+        let dir = scratch("mounted");
+        let (photos, volume) = (dir.join("photos"), dir.join("session/deep/volume"));
+        fs::create_dir_all(&photos).unwrap();
+        fs::create_dir_all(&volume).unwrap();
+        fs::write(photos.join("photo"), b"stays").unwrap();
+        fs::write(dir.join("session/file"), b"goes").unwrap();
+        let result = Command::new("unshare")
+            .args(["-Urm", "sh", "-c", SCRIPT, "sh"])
+            .args([&photos, &volume, &std::env::current_exe().unwrap()])
+            .env(DIR, &dir)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success(), "{result:?}");
+        assert!(text.contains("1 passed"), "{text}");
+        assert!(photos.join("photo").exists());
+        assert!(!dir.join("session/file").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_mounted_disk_keeps_its_files() {
         let dir = scratch("mounted");
@@ -825,7 +870,9 @@ mod tests {
         let (kept, target) = (dir.join("kept"), dir.join("target"));
         fs::create_dir_all(&target).unwrap();
         fs::write(&kept, vec![7u8; FILE]).unwrap();
-        // On APFS `fs::copy` makes a clone that shares its blocks.
+        // On APFS `fs::copy` makes a clone that shares its blocks. Cransweep does
+        // not ask Linux about shared blocks.
+        let shared = cfg!(target_os = "macos");
         fs::copy(&kept, target.join("clone")).unwrap();
         fs::hard_link(&kept, target.join("second-name")).unwrap();
         fs::write(target.join("own"), vec![8u8; FILE]).unwrap();
@@ -838,9 +885,12 @@ mod tests {
             &mut |progress| last = progress.clone(),
         );
         assert_eq!(outcome.deleted, 1, "{:?}", outcome.errors);
-        assert_eq!(outcome.freed, FILE as u64);
+        let expected = if shared { 1 } else { 2 } * FILE as u64;
+        // Ext4 can add a block with the places of a file.
+        let more = outcome.freed.checked_sub(expected);
+        assert!(more.is_some_and(|more| more < 65_536), "{}", outcome.freed);
         // The scan counts the clone in full, so the bar does too.
-        assert_eq!(last.passed, 2 * FILE as u64);
+        assert!(last.passed >= 2 * FILE as u64, "{}", last.passed);
         assert_eq!(fs::read(&kept).unwrap().len(), FILE);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -916,12 +966,10 @@ mod tests {
         }
         fs::set_permissions(&read_only, fs::Permissions::from_mode(0o555)).unwrap();
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
-        let status = Command::new("chflags")
-            .arg("uchg")
-            .arg(&locked)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        if cfg!(target_os = "macos") {
+            let status = Command::new("chflags").arg("uchg").arg(&locked).status();
+            assert!(status.unwrap().success());
+        }
         let mut reports = 0;
         let outcome = nuke(
             &[item(Action::Remove(vec![target.clone()]))],

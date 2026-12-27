@@ -28,6 +28,12 @@ const AFTER_ROWS: f32 = 36.0;
 // A place in a row without texts.
 const PLAIN_X: f32 = 700.0;
 
+// The start of the line under the title after a scan.
+fn scanned() -> String {
+    let computer = cransweep::system::COMPUTER;
+    format!("The trash that comes back on this {computer}. Last scan")
+}
+
 fn save(robot: &Robot, name: &str) -> Result<cranpose::RobotScreenshot, String> {
     let shot = robot.screenshot()?;
     let dir = std::env::var_os("CRANSWEEP_CAPTURES")
@@ -154,10 +160,7 @@ fn wait_scan(robot: &Robot) -> Result<(), String> {
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(60) {
         robot.pump_frames(2)?;
-        if robot
-            .find_text_by_prefix("The trash that comes back on this Mac. Last scan")?
-            .is_some()
-        {
+        if robot.find_text_by_prefix(&scanned())?.is_some() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(30));

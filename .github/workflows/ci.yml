@@ -20,7 +20,7 @@ env:
 
 jobs:
   check:
-    name: Format, Clippy and tests
+    name: Format, Clippy and tests on macOS
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -43,6 +43,50 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --locked --all-targets --features robot -- -D warnings
-      # The window and icon robots need a GPU, so they run on a Mac of a developer
+      # The robots need a GPU here. The Linux job runs them with a GPU made of software.
       - name: Unit tests
         run: cargo test --locked
+
+  linux:
+    name: Clippy, tests and robots on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the toolchain of rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          cargo --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+      - name: Install a display and a Vulkan driver without a GPU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb mesa-vulkan-drivers libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 fonts-dejavu-core
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --features robot -- -D warnings
+      - name: Unit tests
+        run: |
+          # The test of a mounted folder mounts one in a user namespace of its own
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          cargo test --locked
+      - name: Robots
+        run: |
+          cargo build --locked --tests --features robot
+          for robot in window delete files rows icon; do
+            echo "::group::$robot"
+            xvfb-run -a -s "-screen 0 1400x1000x24" \
+              cargo test --locked --features robot --test "${robot}_robot"
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: robot-pictures
+          path: target/captures/*.png
+          if-no-files-found: ignore
+          retention-days: 3

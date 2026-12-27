@@ -1,5 +1,5 @@
 //! What each rule found over time and what was deleted, kept in
-//! ~/Library/Application Support/Cransweep/history.json.
+//! `history.json` in the folder for the state of apps.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -49,9 +49,9 @@ impl History {
     fn file() -> PathBuf {
         match std::env::var_os("CRANSWEEP_HISTORY") {
             Some(file) => PathBuf::from(file),
-            None => {
-                crate::fsutil::home().join("Library/Application Support/Cransweep/history.json")
-            }
+            None => crate::fsutil::home()
+                .join(crate::system::STATE_FOLDER)
+                .join("history.json"),
         }
     }
 

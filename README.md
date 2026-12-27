@@ -1,9 +1,9 @@
 # Cransweep
 <img width="1041" height="1986" alt="image" src="https://github.com/user-attachments/assets/1b184be0-9730-4738-b91b-0fef366baa05" />
 
-Cransweep finds the disk trash that comes back on a Mac and deletes it when you ask. The window is written with [Cranpose](https://github.com/samoylenkodmitry/Cranpose) and its Liquid components.
+Cransweep finds the disk trash that comes back on a Mac or a Linux computer and deletes it when you ask. The window is written with [Cranpose](https://github.com/samoylenkodmitry/Cranpose) and its Liquid components.
 
-Each kind of trash has a rule in `src/rules.rs`:
+Each kind of trash has a rule in `src/rules.rs`. The parts for one system are in `src/rules/macos.rs` and `src/rules/linux.rs`. The table names the folders of macOS. A section below names those of Linux.
 
 | Rule | What it finds | In use when |
 | --- | --- | --- |
@@ -15,20 +15,38 @@ Each kind of trash has a rule in `src/rules.rs`:
 | Series of folders | three or more folders or archives side by side whose names differ only in a date, a hash or a number, such as `run-1`, `run-2` and `run-3`. The older ones must take 500 MB or more together. In a checkout only entries that git ignores count. Names with numbers alone count only there. The newest one stays. The others have a row from 40 MB. They have no tick, as each can be the only copy of its files. | it changed in the last day, a process uses it, it holds the copy of a project that stays or a checkout in it has work that no patch can save |
 | Agent scratch folders | the session folders of Claude Code in `/private/tmp/claude-<user id>` and the other entries there, whose names the agents chose. Ten or more entries that differ only in a random ending, such as the browser profiles of a test run, share a row. Entries of 50 MB or more have a row each. The rest shares one row. Cransweep also finds the scratch folder of each Antigravity task, `~/.gemini/*/brain/<task>/scratch`. Those have no tick, as macOS never cleans them and they can hold the only copy of a result. | it changed in the last day, a process uses it or a checkout in it has work that no patch can save |
 | Old temporary files | the files and folders of yours in the temporary folder of your user and in `/private/tmp`, without the scratch folder of Claude Code. Entries of 50 MB or more and entries with a checkout have a row each. Ten or more entries that differ only in a random ending share a row. | it changed in the last day, a process uses it, it holds a socket or a checkout in it has work that no patch can save |
-| CI caches | `~/ci-cache/*/*` and `~/actions-runner/*/_work` | a job runs. A workspace waits for the `Runner.Worker` process of its own runner only. |
+| CI caches | `~/ci-cache/*/*` and the `_work` folder of each GitHub runner in `~/actions-runner/*`, `~/actions-runner` or `~/actions-runner-*` | a job runs. A workspace waits for the `Runner.Worker` process of its own runner only. |
 | Browser code-sign copies | the copies of Chrome, Brave, Teams and Edge that macOS makes under `/var/folders/.../X` | the copy was made in the first 10 minutes of an app that still runs |
 | App caches | the folders of `~/Library/Caches`, larger than 100 MB, without `com.apple.*` | its app runs, or it changed in the last 10 minutes |
 | Metal archive folders | the `gpuarchiver-*` folders that macOS makes under `/var/folders/.../C/com.apple.gpuarchiver`, one for each Metal binary archive of a process | it changed in the last day |
 | Package manager caches | the caches of uv, npm, bun, Homebrew, the GitHub CLI, the Dart analyzer, NuGet, LLDB and the Espressif tools. The packages of NuGet, Dart and Go and the spec repository of CocoaPods have no tick, as projects link to them or their download is long. The size of the spec repository is an estimate from its git index, as it has over a million files. | the tool runs |
 | Cargo downloads | `~/.cargo/git/checkouts`, `~/.cargo/registry/src` and `cache`. The database of Cargo tells when a build last used each entry. | Cargo or rustc runs. An entry that no build used in the last 3 days waits only while the `Cargo.lock` of a running build names it. |
 | Gradle caches | Gradle versions other than the two newest, the build cache, daemon logs and temporary files. The downloaded dependencies have no tick. | Gradle runs |
-| Old Rust toolchains | toolchains that no `rust-toolchain` file in the projects pins | a process of the toolchain runs |
+| Old Rust toolchains | toolchains that no `rust-toolchain` file in the projects or in the checkouts of the GitHub runners pins | a process of the toolchain runs |
 | Old IDE versions | settings, plugins and logs of Android Studio and JetBrains versions that have a newer version and no installed app. They have no tick. | it changed in the last 7 days |
 | Xcode leftovers | DerivedData, compiled Clang modules, simulator runtimes without a simulator, data of deleted simulators, old device support. When macOS cannot list the simulators, all runtimes show without a tick. | Xcode runs |
 | Android SDK extras | NDKs and build tools older than the two newest, system images that no emulator uses | an emulator runs |
 | Build folders on attached disks | the build folders of the first row on USB disks, cards and other attached disks, also the output of CI runners there. One that git ignores in a checkout has a tick. | something changed it in the last 20 minutes, a process uses it, its CI runner works, or it is in a `ci-cache` folder while any CI job runs |
-| Big old files | files of 100 MB or more under the home folder that nothing changed, moved or copied for a month. They have no tick, and no button ticks them all. The next section says which folders have no row. | a program has it open, it is locked or you may not delete in its folder |
+| Big old files | files of 100 MB or more under the home folder that nothing changed, moved or copied for a month. They have no tick, and no button ticks them all. The card shows the 200 largest. A section below says which folders have no row. | a program has it open, it is locked or you may not delete in its folder |
 | Big old files on attached disks | the same on USB disks, cards and other attached disks. The card tells the free space of each disk. | the same |
+
+## Linux
+
+The rules for browser copies, Metal archives and Xcode exist only on macOS. The others work on both systems. These differ on Linux:
+
+- App caches are the folders of `~/.cache`, larger than 100 MB. A folder has a tick when Cransweep knows the program that fills it again. The caches of Google, JetBrains, Brave, Microsoft and Mozilla have a row for each app. A folder with another name has no tick and waits while a CI job runs. The cache of rclone never has a row, as it can hold files that rclone has yet to upload.
+- Temporary files are those of yours in `/tmp` and `/var/tmp`. Many systems keep `/tmp` in memory. A delete there frees memory and no disk space.
+- The scratch folder of Claude Code is `/tmp/claude-<user id>`.
+- Old IDE versions are the folders of Android Studio and JetBrains IDEs in `~/.config` and `~/.local/share`. Cransweep finds the installed ones through the `product-info.json` of JetBrains Toolbox, of packages and of unpacked archives.
+- The Android SDK is `~/Android/Sdk`.
+- Attached disks are the local file systems below `/media`, `/run/media` and `/mnt` that you can write to. A disk that the system mounts on demand counts when `/etc/fstab` names a local device for it. A scan wakes such a disk.
+- Big files have no row in the hidden folders of home. On a disk with Windows or Linux the system folders have no row.
+
+Cransweep reads the processes and their open files from `/proc`. It needs neither `lsof` nor `ps`. It sees the containers of your user too and finds their files under the paths of the computer. It asks for no password, so it has no rule for files of root such as `/var/cache/pacman`.
+
+A bind mount has the device number of the disk around it. Cransweep asks the kernel whether a folder is the root of a mount and never deletes through one. Files that share blocks on Btrfs or XFS count in full.
+
+Many Linux systems mount a disk with the option `noatime` or `relatime`. With `relatime` the system notes one read of a file each day at most. With `noatime` it notes none, so a file that a program only reads can look old. The cards for big files then say so.
 
 ## What counts as old
 
@@ -45,6 +63,8 @@ macOS moves the access date only for some reads. When a program reads a file eac
 These have no row:
 
 - `~/Library`, `~/Applications`, the Trash, the folders of package managers and toolchains, the CI folders and `~/unmerged`
+- folders that Nextcloud, ownCloud, Syncthing or Dropbox syncs, as a delete there also deletes the file on the other computers
+- folders whose files a program manages: the libraries of Immich and Paperless, games of Steam, the blocks of a Bitcoin node, backups of Duplicity and the disks of Wine
 - the chats and files of agents in `~/.claude`, `~/.codex` and `~/.gemini`
 - git repositories, `node_modules`, `site-packages`, build folders and each folder with a `CACHEDIR.TAG`
 - folders that Finder shows as one file, such as apps, libraries of Photos, projects of Final Cut and virtual machines
@@ -53,13 +73,13 @@ These have no row:
 
 A delete looks at the file once more. When its inode, size or dates are not those of the scan, the file stays. The question before the delete names the files. A row says when a clone or a snapshot shares the blocks of the file, as the delete then frees less.
 
-An attached disk is a local volume that Finder shows and that you can write to. Cransweep reads the list of mounts from the kernel, which asks no server for it. It never touches SMB, NFS, WebDAV, a Tailscale drive or a FUSE mount, so a share without an answer can't hold up a scan. A disk image and a disk with backups of Time Machine stay out too. On a disk with macOS the system folders and the libraries of its users have no row.
+On a Mac an attached disk is a local volume that Finder shows and that you can write to. Cransweep reads the list of mounts from the kernel, which asks no server for it. It never touches SMB, NFS, WebDAV, a Tailscale drive or a FUSE mount that is no local disk, so a share without an answer can't hold up a scan. A disk image and a disk with backups of Time Machine stay out too. On a disk with macOS the system folders and the libraries of its users have no row.
 
 One walk of a disk serves both of its cards. A build folder there has a row under the rules of the first card, at any depth. Its delete checks again that the folder is on an attached disk and still holds build output. No other card can delete on an attached disk, apart from the ticked big files.
 
 The walks for big files and of disks run beside the queue. Other cards and deletes do not wait for them. A disk that gives no folder for a minute is left out, and its card says so. The first scan makes macOS ask whether Cransweep may read Desktop, Documents, Downloads and removable disks. The other cards work without this permission.
 
-Items in use show a warning with the reason and are never deleted. An item without a tick is free to go, but its delete costs more than a new build or download, so you pick it. A delete asks first and does not use the Trash. Apart from single big files and build folders on attached disks, deletes only reach paths at least two levels below the home folder, four levels below `/private/var/folders`, the entries of `/private/tmp` or the entries of the scratch folder of Claude Code. A folder there that holds sessions never goes whole.
+Items in use show a warning with the reason and are never deleted. An item without a tick is free to go, but its delete costs more than a new build or download, so you pick it. A delete asks first and does not use the Trash. Apart from single big files and build folders on attached disks, deletes only reach paths at least two levels below the home folder, four levels below `/private/var/folders`, the entries of `/private/tmp`, `/tmp` and `/var/tmp` or the entries of the scratch folder of Claude Code. A folder there that holds sessions never goes whole.
 
 Some work exists only in a checkout:
 
@@ -99,11 +119,19 @@ Copies of projects and series of folders can hold files without another copy. Cr
 
 Scans and deletes wait in one queue and run one after another. A card whose delete waits says so. A bar at the bottom of the window shows the step that runs: the check that the items are still free, the delete with the item, the bytes freed and the files removed, then the scan of what is left. A delete goes on past an entry that it can't remove. It gives a folder of the item write permission and unlocks a locked file when the system refuses the first try. After the delete, the card lists the items that stayed in use and the entries that failed.
 
-Cransweep keeps the size of each rule at each scan and the limit of the slider in `~/Library/Application Support/Cransweep/history.json`. A card shows those sizes as bars and, after a delete, how much came back since then. The bytes freed are those that the disk got back: a file with a second name counts nothing, and a clone counts only the blocks that no other file shares. The folder around a deleted one keeps its date, so a worktree does not look new after the delete of its build folder.
+Cransweep keeps the size of each rule at each scan and the limit of the slider in `~/Library/Application Support/Cransweep/history.json`, or `~/.local/state/cransweep/history.json` on Linux. A card shows those sizes as bars and, after a delete, how much came back since then. The bytes freed are those that the disk got back: a file with a second name counts nothing, and a clone on APFS counts only the blocks that no other file shares. The folder around a deleted one keeps its date, so a worktree does not look new after the delete of its build folder.
 
 ## Download
 
-The [releases](https://github.com/samoylenkodmitry/cransweep/releases) hold `cransweep-<version>.dmg` for Apple Silicon and macOS 14 or later. Open the disk image and drag Cransweep to Applications. A release without a Developer ID signature says so in its notes. macOS refuses such an app until you run once:
+The [releases](https://github.com/samoylenkodmitry/cransweep/releases) hold a file for each system.
+
+`cransweep-<version>-linux-x86_64.tar.gz` needs glibc 2.35 or later and a Vulkan or OpenGL driver. This command installs the program, its icon and its menu entry for your user:
+
+```sh
+mkdir -p ~/.local && tar -xzf cransweep-<version>-linux-x86_64.tar.gz --strip-components=1 -C ~/.local
+```
+
+`cransweep-<version>.dmg` is for Apple Silicon and macOS 14 or later. Open the disk image and drag Cransweep to Applications. A release without a Developer ID signature says so in its notes. macOS refuses such an app until you run once:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Cransweep.app
@@ -117,7 +145,7 @@ cargo run --release
 
 `cargo run -- --list` prints the scan as text and deletes nothing.
 
-`scripts/bundle-macos.sh --install` builds `Cransweep.app` and copies it to `~/Applications`.
+`scripts/bundle-macos.sh --install` builds `Cransweep.app` and copies it to `~/Applications`. `scripts/bundle-linux.sh --install` builds the Linux archive and unpacks it into `~/.local`.
 
 ## Test
 
@@ -132,7 +160,9 @@ cargo test --test icon_robot --features robot
 
 The window robot opens a hidden window, waits for the scan, opens a card and saves pictures to `target/captures`. It never presses a delete button. The delete robot makes a scratch home folder with build folders and a Codex worktree, with a read-only folder and a locked file among them. It runs the window there with only the rules that look in the home folder (`CRANSWEEP_RULES=builds,codex-worktrees,worktrees`), presses Delete on three cards in a row and checks that the deletes run to the end. A worktree with a file that is not committed and one that is not merged must still be there. Then the robot ticks both and presses Delete again. The file must be in a patch in the scratch home folder. The files robot makes a scratch home folder with three films and puts the clock of the scan forty days ahead (`CRANSWEEP_LATER`, which only a build with the `robot` feature reads). It moves the slider to five years and to one day, ticks one film and deletes it. The other films must still be there. The rows robot opens a card with 130 rows, which is more than one GPU texture holds. It checks each row in the picture against the layout. `CRANPOSE_ROBOT_CAPTURE_SCALE=2` makes the pictures of the robots as sharp as on a Retina display. The icon robot draws `assets/icon.png` with Cranpose.
 
-CI runs the format check, Clippy and the unit tests on each push and pull request. The robots need a GPU and run only on a developer's Mac.
+CI runs the format check, Clippy and the unit tests on macOS and Linux for each push and pull request. On Linux it also runs the robots, each on its own Xvfb display with the software Vulkan driver of Mesa. On macOS the robots need a GPU, so they run on a developer's Mac.
+
+One unit test on Linux makes a bind mount in a user namespace of its own. It fails on a system that forbids this. On Ubuntu 24.04 or later `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` allows it.
 
 ## Release
 
@@ -143,7 +173,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The Release workflow builds the disk image on a GitHub Mac runner and publishes it as a GitHub release. A tag that differs from the version in `Cargo.toml` fails the run. A manual run of the workflow builds, signs and notarizes the disk image the same way and publishes nothing.
+The Release workflow builds the disk image on a GitHub Mac runner and the Linux archive in a Debian 12 container on a GitHub Linux runner. It publishes both in one GitHub release. A tag that differs from the version in `Cargo.toml` fails the run. A manual run of the workflow builds both the same way, signs and notarizes the disk image and publishes nothing.
 
 The workflow signs, notarizes and staples the app when the repository has these secrets: `CRANSWEEP_MACOS_DEVID_P12_BASE64`, `CRANSWEEP_MACOS_DEVID_P12_PASSWORD`, `CRANSWEEP_ASC_API_KEY_P8_BASE64`, `CRANSWEEP_ASC_API_KEY_ID` and `CRANSWEEP_ASC_API_ISSUER_ID`. Without them the app gets an ad-hoc signature.
 

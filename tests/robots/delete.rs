@@ -22,7 +22,11 @@ use cranpose::{AppLauncher, Robot};
 const LIMIT: Duration = Duration::from_secs(120);
 // Enough small files that the first delete still runs while the robot
 // asks for the second one.
-const SMALL_FILES: usize = 40_000;
+const SMALL_FILES: usize = if cfg!(target_os = "macos") {
+    40_000
+} else {
+    200_000
+};
 // Projects whose rows make the list taller than the window.
 const MORE_PROJECTS: usize = 10;
 
@@ -31,6 +35,12 @@ struct Fixture {
     builds: Vec<PathBuf>,
     worktrees: Vec<PathBuf>,
     kept: Vec<PathBuf>,
+}
+
+// The start of the line under the title after a scan.
+fn scanned() -> String {
+    let computer = cransweep::system::COMPUTER;
+    format!("The trash that comes back on this {computer}. Last scan")
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -157,13 +167,12 @@ fn make_fixture() -> Fixture {
     // locked file. They are set last, so the backdating can still open them.
     let read_only = big.join("target/debug/deps/0");
     fs::set_permissions(&read_only, fs::Permissions::from_mode(0o555)).unwrap();
-    let locked = small.join("target/debug/app");
-    let status = Command::new("chflags")
-        .arg("uchg")
-        .arg(&locked)
-        .status()
-        .unwrap();
-    assert!(status.success(), "chflags uchg failed");
+    // Only root can lock a file on Linux.
+    if cfg!(target_os = "macos") {
+        let locked = small.join("target/debug/app");
+        let status = Command::new("chflags").arg("uchg").arg(&locked).status();
+        assert!(status.unwrap().success(), "chflags uchg failed");
+    }
     Fixture {
         home,
         builds,
@@ -238,9 +247,7 @@ fn wait_for(
 fn check(robot: &Robot, fixture: &Fixture) -> Result<(), String> {
     robot.pump_frames(4)?;
     let took = wait_for(robot, "the scan", || {
-        Ok(robot
-            .find_text_by_prefix("The trash that comes back on this Mac. Last scan")?
-            .is_some())
+        Ok(robot.find_text_by_prefix(&scanned())?.is_some())
     })?;
     println!("scan took {took:.1} s");
     robot.pump_frames(3)?;
@@ -260,16 +267,16 @@ fn check(robot: &Robot, fixture: &Fixture) -> Result<(), String> {
             return Err(format!("{answer} moved the cards by {moved} points"));
         }
     }
-    nuke_card(robot, "Codex worktrees", "Delete")?;
-    nuke_card(robot, "Old git worktrees", "Delete")?;
-    save(robot, "2-running")?;
-    let waiting = robot.find_text_bounds_exact("Waiting")?.is_some();
     let progress = robot
         .find_text_by_prefix("Deleting Build folders")?
         .is_some()
         || robot
             .find_text_by_prefix("Checking Build folders")?
             .is_some();
+    nuke_card(robot, "Codex worktrees", "Delete")?;
+    let waiting = robot.find_text_bounds_exact("Waiting")?.is_some();
+    nuke_card(robot, "Old git worktrees", "Delete")?;
+    save(robot, "2-running")?;
     println!(
         "while the first delete ran: second card waiting {waiting}, progress shown {progress}"
     );
@@ -395,10 +402,12 @@ fn main() -> anyhow::Result<()> {
         })
         .try_run(cransweep::App)?;
     let result = receiver.recv()?;
-    let _ = Command::new("chflags")
-        .args(["-R", "nouchg"])
-        .arg(&fixture.home)
-        .status();
+    if cfg!(target_os = "macos") {
+        let _ = Command::new("chflags")
+            .args(["-R", "nouchg"])
+            .arg(&fixture.home)
+            .status();
+    }
     let _ = Command::new("chmod")
         .args(["-R", "u+rwx"])
         .arg(&fixture.home)

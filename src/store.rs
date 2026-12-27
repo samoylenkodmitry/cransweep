@@ -25,6 +25,8 @@ use crate::rules::{self, Env, Keeps, Rule};
 pub struct Found {
     /// The items of the card: those of `scanned` after the age limit.
     pub items: Vec<Item>,
+    /// The line about the items without a row.
+    pub more: Option<Line>,
     pub done: bool,
     /// What the scan found, of any age.
     pub scanned: Arc<Vec<Item>>,
@@ -39,7 +41,12 @@ impl Found {
     // The items under another age limit.
     fn relist(&mut self, rule: &Rule, age: Option<Duration>) {
         if let Some(at) = self.at {
-            self.items = rule.listed(&self.scanned, at, age);
+            let items = rule.listed(&self.scanned, at, age);
+            (self.items, self.more) = if rule.files() {
+                files::largest(items)
+            } else {
+                (items, None)
+            };
         }
     }
 }

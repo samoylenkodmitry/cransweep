@@ -67,25 +67,11 @@ pub fn obstacle(dir: &Path) -> Option<String> {
 
 // Whether a git filter applies to one of the files `listed`.
 fn filtered(dir: &Path, listed: &str) -> Option<bool> {
-    let mut child = checkout::command(dir)
-        .args(["check-attr", "-z", "--stdin", "filter"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdin = child.stdin.take()?;
-    let mut stdout = child.stdout.take()?;
-    let text = std::thread::scope(|scope| {
-        scope.spawn(move || stdin.write_all(listed.as_bytes()));
-        let mut text = Vec::new();
-        stdout.read_to_end(&mut text).ok().map(|_| text)
-    })?;
-    if !child.wait().ok()?.success() {
+    let (code, text) = checkout::ask(dir, &["check-attr", "-z", "--stdin", "filter"], listed)?;
+    if code != 0 {
         return None;
     }
     // Each file gives its path, the attribute and the value.
-    let text = String::from_utf8_lossy(&text);
     let mut values = text.split('\0').skip(2).step_by(3);
     Some(values.any(|value| value != "unspecified" && value != "unset"))
 }
@@ -237,6 +223,8 @@ impl Scratch {
             .args(["-c", "core.hooksPath=/dev/null"])
             .args(["-c", "core.splitIndex=false"])
             .args(["-c", "apply.ignoreWhitespace=no"])
+            // The setting `input` takes the line ends of Windows out of a file.
+            .args(["-c", "core.autocrlf=false"])
             .args(args)
             .env("GIT_INDEX_FILE", self.root.join(index))
             .env("GIT_OBJECT_DIRECTORY", self.root.join("objects"));
@@ -647,6 +635,7 @@ mod tests {
         fs::write(fixture.repo.join("turns"), b"turns\n").unwrap();
         commit(&fixture.repo, "more files");
         run(&fixture.repo, &["push", "-q", "origin", "main"]);
+        run(&fixture.repo, &["config", "core.autocrlf", "input"]);
         fixture
     }
 
@@ -654,6 +643,7 @@ mod tests {
     fn a_deleted_clone_comes_back_from_the_server_and_its_patches() {
         let fixture = start("patch-clone");
         let copy = fixture.clone_to("code/copy");
+        run(&copy, &["config", "core.autocrlf", "input"]);
         run(&copy, &["checkout", "-q", "-b", "side/idea"]);
         fs::write(copy.join("idea.rs"), b"idea\n").unwrap();
         commit(

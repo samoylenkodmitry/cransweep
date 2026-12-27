@@ -23,6 +23,7 @@ use crate::model::{Category, Item, Line};
 use crate::patch;
 use crate::rules::{self, Keeps, Rule};
 use crate::store::{AppState, Done, Running, Step, Store};
+use crate::system;
 
 const ACCENT: Color = Color::from_rgb_u8(255, 107, 53);
 
@@ -341,7 +342,10 @@ fn Header(store: Handle<Arc<Store>>, state: Rc<AppState>) {
                         (false, None) => "Not scanned yet".to_owned(),
                     };
                     Text(
-                        format!("The trash that comes back on this Mac. {line}."),
+                        format!(
+                            "The trash that comes back on this {}. {line}.",
+                            system::COMPUTER
+                        ),
                         Modifier::empty(),
                         colored(&liquid_typography().subheadline, colors.secondary_label),
                     );
@@ -493,15 +497,25 @@ fn AgePanel(store: Handle<Arc<Store>>, age: Option<Duration>) {
 const START: Duration = Duration::from_secs(8 * 3_600);
 // The width of the thumb of the slider. Its center is at a mark.
 const THUMB: f32 = 37.0;
-const MARK: f32 = 64.0;
+// The room for a time under the slider with text of the usual size.
+const MARK: (f32, f32) = (64.0, 16.0);
+
+// The left end of a mark of the width `mark` in a line of the width `width`. The
+// line of a narrow window can be shorter than the mark.
+fn mark_start(center: f32, mark: f32, width: f32) -> f32 {
+    (center - mark / 2.0).min(width - mark).max(0.0)
+}
 
 // The times under the slider, each at its place on the logarithmic scale.
 #[composable]
 fn AgeMarks() {
-    BoxWithConstraints(Modifier::empty().fill_max_width(), |scope| {
+    // The person can set a larger text in the system.
+    let scale = local_density().current().font_scale().max(1.0);
+    let (mark, line) = (MARK.0 * scale, MARK.1 * scale);
+    BoxWithConstraints(Modifier::empty().fill_max_width(), move |scope| {
         let width = scope.constraints().max_width;
         Box(
-            Modifier::empty().fill_max_width().height(16.0),
+            Modifier::empty().fill_max_width().height(line),
             BoxSpec::default(),
             move || {
                 for (age, text) in age::MARKS {
@@ -514,8 +528,8 @@ fn AgeMarks() {
                     };
                     Box(
                         Modifier::empty()
-                            .size_points(MARK, 16.0)
-                            .offset((center - MARK / 2.0).clamp(0.0, width - MARK), 0.0),
+                            .size_points(mark, line)
+                            .offset(mark_start(center, mark, width), 0.0),
                         BoxSpec::default().content_alignment(alignment),
                         move || {
                             Text(
@@ -602,6 +616,10 @@ fn Filters(filter: MutableState<Option<Category>>, state: Rc<AppState>) {
                 "All".into(),
             );
             for category in Category::ALL {
+                // Such as Xcode on Linux.
+                if !rules::active().iter().any(|rule| rule.category == category) {
+                    continue;
+                }
                 let size: u64 = rules::active()
                     .iter()
                     .filter(|rule| rule.category == category)
@@ -656,7 +674,7 @@ fn RuleCard(
         .last()
         .copied()
         .zip(history.left.last().copied());
-    let told = found.told;
+    let told: Vec<Line> = found.told.into_iter().chain(found.more).collect();
     let age = state.age();
     let items = Rc::new(found.items);
     let ticked: Rc<Vec<bool>> = Rc::new(items.iter().map(|item| state.ticked(item)).collect());
@@ -1355,5 +1373,19 @@ impl Question {
             title: format!("Delete {} from {}?", items_text(count), rule.title),
             text,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mark_start;
+
+    #[test]
+    fn a_mark_stays_in_its_line() {
+        assert_eq!(mark_start(100.0, 64.0, 400.0), 68.0);
+        assert_eq!(mark_start(10.0, 64.0, 400.0), 0.0);
+        assert_eq!(mark_start(390.0, 64.0, 400.0), 336.0);
+        // The window is narrower than the mark.
+        assert_eq!(mark_start(10.0, 96.0, 40.0), 0.0);
     }
 }
