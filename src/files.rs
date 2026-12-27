@@ -1,6 +1,7 @@
 //! Big files that nobody touched for long, under the home folder and on the
 //! attached disks. Each can be the only copy, so none starts with a tick.
 //! The walks run beside the other rules: a slow disk holds up nothing else.
+//! One walk of a disk finds its big files and its build folders.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -21,6 +22,8 @@ use crate::rules::{self, Env};
 /// The rules of this module.
 pub const AT_HOME: &str = "big-files";
 pub const ON_DISKS: &str = "disk-files";
+/// The rule for the build folders on the attached disks.
+pub const BUILDS: &str = "disk-builds";
 
 /// The space on disk from which a file is big.
 const BIG: u64 = 100_000_000;
@@ -109,8 +112,9 @@ const PACKAGES: &[&str] = &[
     "download",
 ];
 
-/// Whether the walk from `root` leaves out the folder `child` of `parent`.
-fn stays_out(place: Place, root: &Path, parent: &Path, child: &str) -> bool {
+/// Whether the folder `child` of `parent` belongs to macOS, to an app or to
+/// another rule, so that nothing in it has a row.
+fn closed(place: Place, root: &Path, parent: &Path, child: &str) -> bool {
     let at_root = parent == root
         && match place {
             Place::Home => NOT_AT_HOME.contains(&child),
@@ -124,9 +128,12 @@ fn stays_out(place: Place, root: &Path, parent: &Path, child: &str) -> bool {
     let package = child.rsplit_once('.').is_some_and(|(stem, ending)| {
         !stem.is_empty() && PACKAGES.contains(&ending.to_ascii_lowercase().as_str())
     });
-    at_root
-        || of_user
-        || package
+    at_root || of_user || package
+}
+
+/// Whether the walk from `root` leaves out the folder `child` of `parent`.
+fn stays_out(place: Place, root: &Path, parent: &Path, child: &str) -> bool {
+    closed(place, root, parent, child)
         || NOT_ANYWHERE.contains(&child)
         || rules::build_kind(parent, child).is_some()
 }
@@ -162,9 +169,25 @@ pub fn in_reach(path: &Path, home: &Path, disks: &[Mount]) -> bool {
             })
 }
 
+/// Whether the walk of one of `disks` could have found the build folder `path`,
+/// and the folder still is one.
+pub fn build_in_reach(path: &Path, home: &Path, disks: &[Mount]) -> bool {
+    let Some(disk) = disks.iter().find(|disk| path.starts_with(&disk.path)) else {
+        return false;
+    };
+    !path.starts_with(home)
+        && in_reach(path, home, disks)
+        && path
+            .parent()
+            .is_some_and(|parent| !closed(Place::Disk, &disk.path, parent, &name(path)))
+        && rules::build_output(path).is_some()
+}
+
 #[derive(Default)]
 struct Walk {
     files: Vec<(PathBuf, fs::Metadata)>,
+    /// The build folders on a disk. Another rule finds those of home.
+    builds: Vec<PathBuf>,
     /// The folders right below the root that macOS does not let Cransweep read.
     refused: Vec<PathBuf>,
 }
@@ -208,21 +231,22 @@ fn walk(place: Place, root: &Path, mounts: &HashSet<PathBuf>, beat: &AtomicU64) 
         while let Some(folder) = next() {
             let listed = list(place, root, &folder, mounts);
             beat.fetch_add(1, Ordering::Relaxed);
-            let (children, files, refused) = match listed {
-                Ok((children, files)) => (children, files, None),
+            let (listed, refused) = match listed {
+                Ok(listed) => (listed, None),
                 Err(error) => {
                     let near = folder == root || folder.parent() == Some(root);
                     let refused = near && error.kind() == io::ErrorKind::PermissionDenied;
-                    (Vec::new(), Vec::new(), refused.then_some(folder))
+                    (Listed::default(), refused.then_some(folder))
                 }
             };
-            if !files.is_empty() || refused.is_some() {
+            if !listed.files.is_empty() || !listed.builds.is_empty() || refused.is_some() {
                 let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
-                found.files.extend(files);
+                found.files.extend(listed.files);
+                found.builds.extend(listed.builds);
                 found.refused.extend(refused);
             }
             let mut folders = folders.lock().unwrap_or_else(PoisonError::into_inner);
-            folders.waiting.extend(children);
+            folders.waiting.extend(listed.children);
             folders.open -= 1;
             drop(folders);
             changed.notify_all();
@@ -258,12 +282,17 @@ fn leave_the_cloud() {
     }
 }
 
-type Listed = (Vec<PathBuf>, Vec<(PathBuf, fs::Metadata)>);
+#[derive(Default)]
+struct Listed {
+    /// The folders to walk.
+    children: Vec<PathBuf>,
+    files: Vec<(PathBuf, fs::Metadata)>,
+    builds: Vec<PathBuf>,
+}
 
-// The folders to walk and the big files of `folder`.
+// What the walk needs from `folder`.
 fn list(place: Place, root: &Path, folder: &Path, mounts: &HashSet<PathBuf>) -> io::Result<Listed> {
-    let mut children = Vec::new();
-    let mut files = Vec::new();
+    let mut listed = Listed::default();
     // A bare repository has these three entries.
     let mut bare = 0;
     for entry in fs::read_dir(folder)?.flatten() {
@@ -279,14 +308,24 @@ fn list(place: Place, root: &Path, folder: &Path, mounts: &HashSet<PathBuf>) -> 
         }
         // Tools mark their caches and build output with this file.
         if entry_name == "CACHEDIR.TAG" || bare == 3 {
-            return Ok(Listed::default());
+            let build = place == Place::Disk && folder != root && rules::is_cargo_output(folder);
+            return Ok(Listed {
+                builds: build.then(|| folder.to_path_buf()).into_iter().collect(),
+                ..Listed::default()
+            });
         }
         if kind.is_dir() {
             let path = entry.path();
-            if !stays_out(place, root, folder, &entry_name.to_string_lossy())
-                && !mounts.contains(&path)
-            {
-                children.push(path);
+            let child = entry_name.to_string_lossy();
+            if mounts.contains(&path) || closed(place, root, folder, &child) {
+                continue;
+            }
+            if rules::build_kind(folder, &child).is_some() {
+                if place == Place::Disk {
+                    listed.builds.push(path);
+                }
+            } else if !NOT_ANYWHERE.contains(&child.as_ref()) {
+                listed.children.push(path);
             }
         } else if kind.is_file()
             && let Ok(meta) = entry.metadata()
@@ -294,30 +333,49 @@ fn list(place: Place, root: &Path, folder: &Path, mounts: &HashSet<PathBuf>) -> 
             && meta.nlink() == 1
             && meta.blocks() * 512 >= BIG
         {
-            files.push((entry.path(), meta));
+            listed.files.push((entry.path(), meta));
         }
     }
-    Ok((children, files))
+    Ok(listed)
 }
 
 /// The big files under the home folder, of any age.
 pub fn at_home(env: &Env) -> Vec<Item> {
     let walk = walk(Place::Home, &env.home, &env.mounts, &AtomicU64::new(0));
     refused(env, AT_HOME, &walk);
-    items(AT_HOME, walk)
+    items(AT_HOME, &walk)
 }
 
 // A disk that gives no folder for this long does not answer any more.
 const SILENCE: Duration = Duration::from_secs(60);
 
-/// The big files on the attached disks, of any age.
-pub fn on_disks(env: &Env) -> Vec<Item> {
+/// An attached disk and what the walk of it brought.
+pub struct Attached {
+    root: PathBuf,
+    answer: Answer,
+}
+
+enum Answer {
+    Walked {
+        space: Line,
+        walk: Walk,
+    },
+    /// The disk of Time Machine.
+    Backups,
+    Silence,
+}
+
+/// The walks of all attached disks, at the same time.
+pub fn walk_disks(env: &Env) -> Vec<Attached> {
+    let mut mounts = env.mounts.clone();
+    // A home folder on such a disk has rules of its own.
+    mounts.insert(env.home.clone());
     let walks: Vec<_> = disks::attached()
         .into_iter()
         .map(|disk| {
             let beat = Arc::new(AtomicU64::new(0));
             let (sender, answer) = mpsc::channel();
-            let (root, mounts, count) = (disk.path.clone(), env.mounts.clone(), Arc::clone(&beat));
+            let (root, mounts, count) = (disk.path.clone(), mounts.clone(), Arc::clone(&beat));
             // The thread of a disk that never answers stays behind.
             std::thread::spawn(move || {
                 let space = space(&root);
@@ -328,26 +386,62 @@ pub fn on_disks(env: &Env) -> Vec<Item> {
             (disk.path, beat, answer)
         })
         .collect();
-    let mut found = Vec::new();
-    for (root, beat, answer) in walks {
-        let disk = name(&root);
-        match wait(&beat, &answer, SILENCE) {
-            Some((_, None)) => env.tell(
-                ON_DISKS,
+    walks
+        .into_iter()
+        .map(|(root, beat, answer)| {
+            let answer = match wait(&beat, &answer, SILENCE) {
+                Some((space, Some(walk))) => Answer::Walked { space, walk },
+                Some((_, None)) => Answer::Backups,
+                None => Answer::Silence,
+            };
+            Attached { root, answer }
+        })
+        .collect()
+}
+
+// The walks of the disks that Cransweep could read. The card of `rule` gets a
+// line about each disk.
+fn walked<'a>(env: &'a Env, rule: &'static str) -> Vec<&'a Walk> {
+    let mut walks = Vec::new();
+    for Attached { root, answer } in env.disks() {
+        let disk = name(root);
+        match answer {
+            Answer::Walked { space, walk } => {
+                // A line keeps the card in the window. The card for big files
+                // shows each disk already.
+                if rule != BUILDS || !walk.builds.is_empty() {
+                    env.tell(rule, space.clone());
+                }
+                refused(env, rule, walk);
+                walks.push(walk);
+            }
+            Answer::Backups => env.tell(
+                rule,
                 format!("{disk} holds backups of Time Machine, so Cransweep leaves it out."),
             ),
-            Some((space, Some(walk))) => {
-                env.tell(ON_DISKS, space);
-                refused(env, ON_DISKS, &walk);
-                found.extend(items(ON_DISKS, walk));
-            }
-            None => env.tell(
-                ON_DISKS,
+            Answer::Silence => env.tell(
+                rule,
                 format!("{disk} does not answer, or macOS waits for your permission to read it."),
             ),
         }
     }
-    found
+    walks
+}
+
+/// The big files on the attached disks, of any age.
+pub fn on_disks(env: &Env) -> Vec<Item> {
+    walked(env, ON_DISKS)
+        .into_iter()
+        .flat_map(|walk| items(ON_DISKS, walk))
+        .collect()
+}
+
+/// The build folders on the attached disks.
+pub fn builds_on_disks(env: &Env) -> Vec<PathBuf> {
+    walked(env, BUILDS)
+        .into_iter()
+        .flat_map(|walk| walk.builds.iter().cloned())
+        .collect()
 }
 
 // The free space of the disk at `root`.
@@ -403,10 +497,10 @@ fn refused(env: &Env, rule: &'static str, walk: &Walk) {
     }
 }
 
-fn items(rule: &str, walk: Walk) -> Vec<Item> {
+fn items(rule: &str, walk: &Walk) -> Vec<Item> {
     walk.files
-        .into_iter()
-        .map(|(path, meta)| item(rule, path, &meta))
+        .iter()
+        .map(|(path, meta)| item(rule, path.clone(), meta))
         .collect()
 }
 
@@ -722,6 +816,64 @@ mod tests {
         assert!(!in_reach(&root, home, &[disk]));
         let walk = walk(Place::Disk, &root, &HashSet::new(), &AtomicU64::new(0));
         assert_eq!(walk.files.len(), 2, "{:?}", walk.files);
+    }
+
+    #[test]
+    fn a_walk_of_a_disk_finds_build_folders_too() {
+        let files = Files::new("disk-builds");
+        let root = files.root.join("Stick");
+        let target = |project: &str| {
+            let project = root.join(project);
+            fs::create_dir_all(project.join("target/debug")).unwrap();
+            fs::write(project.join("Cargo.toml"), b"[package]").unwrap();
+            project.join("target")
+        };
+        let plain = target("code/app");
+        let named = root.join("out/linux");
+        crate::rules::tests::cargo_output(&named);
+        // The big file in a build folder is part of it.
+        files.add("Stick/out/linux/debug/app");
+        let closed = [
+            target("System/app"),
+            target("Users/me/Library/app"),
+            target("Tool.app/Contents/app"),
+            target("share/app"),
+            target("me/app"),
+        ];
+        let mounts = HashSet::from([root.join("share"), root.join("me")]);
+        let mut walk = walk(Place::Disk, &root, &mounts, &AtomicU64::new(0));
+        walk.builds.sort();
+        assert_eq!(walk.builds, [plain.clone(), named.clone()]);
+        assert!(walk.files.is_empty(), "{:?}", walk.files);
+
+        // The guard of a delete agrees with the walk.
+        let disk = Mount {
+            path: root.clone(),
+            source: "/dev/disk9s1".to_owned(),
+            kind: "apfs".to_owned(),
+            local: true,
+            writable: true,
+            visible: true,
+        };
+        let home = root.join("me");
+        let reach = |path: &Path| build_in_reach(path, &home, std::slice::from_ref(&disk));
+        assert!(reach(&plain) && reach(&named));
+        for path in &closed {
+            assert!(
+                path.ends_with("share/app/target") || !reach(path),
+                "{path:?}"
+            );
+        }
+        assert!(!reach(&root) && !reach(&root.join("code/app")));
+        assert!(!build_in_reach(&plain, &home, &[]));
+        let link = root.join("code/link");
+        std::os::unix::fs::symlink(root.join("code/app"), &link).unwrap();
+        assert!(!reach(&link.join("target")));
+        std::os::unix::fs::symlink(&named, root.join("code/linux")).unwrap();
+        assert!(!reach(&root.join("code/linux")));
+        // Without its project the folder is no build output any more.
+        fs::remove_file(root.join("code/app/Cargo.toml")).unwrap();
+        assert!(!reach(&plain));
     }
 
     #[test]

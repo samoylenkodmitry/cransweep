@@ -26,6 +26,7 @@ Each kind of trash has a rule in `src/rules.rs`:
 | Old IDE versions | settings, plugins and logs of Android Studio and JetBrains versions that have a newer version and no installed app. They have no tick. | it changed in the last 7 days |
 | Xcode leftovers | DerivedData, compiled Clang modules, simulator runtimes without a simulator, data of deleted simulators, old device support. When macOS cannot list the simulators, all runtimes show without a tick. | Xcode runs |
 | Android SDK extras | NDKs and build tools older than the two newest, system images that no emulator uses | an emulator runs |
+| Build folders on attached disks | the build folders of the first row on USB disks, cards and other attached disks, also the output of CI runners there. One that git ignores in a checkout has a tick. | something changed it in the last 20 minutes, a process uses it, its CI runner works, or it is in a `ci-cache` folder while any CI job runs |
 | Big old files | files of 100 MB or more under the home folder that nothing changed, moved or copied for a month. They have no tick, and no button ticks them all. The next section says which folders have no row. | a program has it open, it is locked or you may not delete in its folder |
 | Big old files on attached disks | the same on USB disks, cards and other attached disks. The card tells the free space of each disk. | the same |
 
@@ -54,9 +55,11 @@ A delete looks at the file once more. When its inode, size or dates are not thos
 
 An attached disk is a local volume that Finder shows and that you can write to. Cransweep reads the list of mounts from the kernel, which asks no server for it. It never touches SMB, NFS, WebDAV, a Tailscale drive or a FUSE mount, so a share without an answer can't hold up a scan. A disk image and a disk with backups of Time Machine stay out too. On a disk with macOS the system folders and the libraries of its users have no row.
 
-The walks for big files run beside the queue. Other cards and deletes do not wait for them. A disk that gives no folder for a minute is left out, and its card says so. The first scan makes macOS ask whether Cransweep may read Desktop, Documents, Downloads and removable disks. The other cards work without this permission.
+One walk of a disk serves both of its cards. A build folder there has a row under the rules of the first card, at any depth. Its delete checks again that the folder is on an attached disk and still holds build output. No other card can delete on an attached disk, apart from the ticked big files.
 
-Items in use show a warning with the reason and are never deleted. An item without a tick is free to go, but its delete costs more than a new build or download, so you pick it. A delete asks first and does not use the Trash. Apart from single big files, deletes only reach paths at least two levels below the home folder, four levels below `/private/var/folders`, the entries of `/private/tmp` or the entries of the scratch folder of Claude Code. A folder there that holds sessions never goes whole.
+The walks for big files and of disks run beside the queue. Other cards and deletes do not wait for them. A disk that gives no folder for a minute is left out, and its card says so. The first scan makes macOS ask whether Cransweep may read Desktop, Documents, Downloads and removable disks. The other cards work without this permission.
+
+Items in use show a warning with the reason and are never deleted. An item without a tick is free to go, but its delete costs more than a new build or download, so you pick it. A delete asks first and does not use the Trash. Apart from single big files and build folders on attached disks, deletes only reach paths at least two levels below the home folder, four levels below `/private/var/folders`, the entries of `/private/tmp` or the entries of the scratch folder of Claude Code. A folder there that holds sessions never goes whole.
 
 Some work exists only in a checkout:
 
