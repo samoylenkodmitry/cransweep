@@ -4,7 +4,10 @@
 //! each rule found, how its size changed over the scans and what came back
 //! after the last delete.
 
+pub mod age;
 pub mod checkout;
+pub mod disks;
+pub mod files;
 pub mod fsutil;
 pub mod history;
 pub mod icons;

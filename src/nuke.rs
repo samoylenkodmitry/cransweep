@@ -9,8 +9,10 @@ use std::process::Command;
 use std::time::SystemTime;
 
 use crate::checkout::{self, Kind};
+use crate::disks;
+use crate::files;
 use crate::fsutil;
-use crate::model::{Action, Item};
+use crate::model::{Action, Item, Stamp};
 use crate::patch;
 
 /// What a delete did.
@@ -164,6 +166,10 @@ fn run(
                 }
             }
         }
+        Action::RemoveFile { path, seen } => {
+            let result = guard_file(path).and_then(|()| remove_file(path, seen, progress, report));
+            failures.extend(result.err());
+        }
         Action::Run(command) => {
             let Some((program, args)) = command.split_first() else {
                 failures.push("empty command".to_owned());
@@ -184,6 +190,29 @@ fn run(
         }
     }
     failures
+}
+
+// Deletes the file `path` of the person when it is the one that `seen`
+// describes. A lock of Finder says that the file must stay, so it stays.
+fn remove_file(
+    path: &Path,
+    seen: &Stamp,
+    progress: &mut Progress,
+    report: &mut dyn FnMut(&Progress),
+) -> Result<(), String> {
+    let failed = |error: io::Error| format!("{}: {error}", fsutil::tilde(path));
+    let meta = fs::symlink_metadata(path).map_err(failed)?;
+    if !meta.is_file() || Stamp::of(&meta) != *seen {
+        return Err("it stays, it changed after the scan".to_owned());
+    }
+    let freed = fsutil::freed_by_delete(path, &meta);
+    let _date = ParentDate::keep(path);
+    fs::remove_file(path).map_err(failed)?;
+    progress.freed += freed;
+    progress.passed += meta.blocks() * 512;
+    progress.entries += 1;
+    report(progress);
+    Ok(())
 }
 
 // Deletes `root` with everything under it, after the guard below. An entry
@@ -453,6 +482,28 @@ pub fn guard(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Refuses a path that no walk for big files could have found: one outside
+/// the home folder and the attached disks, in the data of an app, in a git
+/// repository or in the folder with the patches. A link on the way to the
+/// file could lead anywhere, so it is refused too.
+pub fn guard_file(path: &Path) -> Result<(), String> {
+    let home = fsutil::home();
+    let disks = if path.starts_with(&home) {
+        Vec::new()
+    } else {
+        disks::attached()
+    };
+    let plain = path.is_absolute() && path.components().all(|part| part.as_os_str() != "..");
+    if plain && files::in_reach(path, &home, &disks) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is outside the folders where Cransweep looks for big files",
+            path.display()
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,6 +560,56 @@ mod tests {
 
     fn item(action: Action) -> Item {
         Item::new("test", "key", "test item", action)
+    }
+
+    #[test]
+    fn the_guard_of_files_refuses_the_data_of_apps_and_links() {
+        let home = fsutil::home();
+        assert!(guard_file(&home.join("film.mov")).is_ok());
+        assert!(guard_file(&home).is_err());
+        assert!(guard_file(&home.join("Library/film.mov")).is_err());
+        assert!(guard_file(&home.join("../film.mov")).is_err());
+        assert!(guard_file(Path::new("film.mov")).is_err());
+        assert!(guard_file(Path::new("/Applications/film.mov")).is_err());
+        assert!(guard_file(Path::new("/private/tmp/film.mov")).is_err());
+        let dir = scratch("guard-link");
+        std::os::unix::fs::symlink(&home, dir.join("home")).unwrap();
+        assert!(guard_file(&dir.join("home/film.mov")).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_file_that_the_scan_saw_goes() {
+        let dir = scratch("one-file");
+        let file = dir.join("film.mov");
+        fs::write(&file, vec![1; 100_000]).unwrap();
+        let mut progress = Progress::default();
+        let mut remove = |seen: &Stamp| super::remove_file(&file, seen, &mut progress, &mut |_| {});
+        let seen = Stamp::of(&fs::metadata(&file).unwrap());
+        // Another file came to the same path.
+        fs::rename(&file, dir.join("first.mov")).unwrap();
+        fs::write(&file, vec![2; 100_000]).unwrap();
+        let stays = Err("it stays, it changed after the scan".to_owned());
+        assert_eq!(remove(&seen), stays);
+        // A lock of Finder holds.
+        let lock = |flag: &str| {
+            let status = Command::new("chflags").arg(flag).arg(&file).status();
+            assert!(status.unwrap().success());
+        };
+        lock("uchg");
+        let now = Stamp::of(&fs::metadata(&file).unwrap());
+        assert!(remove(&now).unwrap_err().contains("not permitted"));
+        assert!(file.exists());
+        lock("nouchg");
+        let now = Stamp::of(&fs::metadata(&file).unwrap());
+        assert_eq!(remove(&now), Ok(()));
+        assert!(!file.exists() && dir.join("first.mov").exists());
+        // A link is no file of the scan.
+        std::os::unix::fs::symlink(dir.join("first.mov"), &file).unwrap();
+        let target = Stamp::of(&fs::metadata(&file).unwrap());
+        assert_eq!(remove(&target), stays);
+        assert_eq!((progress.freed, progress.entries), (102_400, 1));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

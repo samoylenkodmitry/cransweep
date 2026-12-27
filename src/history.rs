@@ -35,6 +35,10 @@ pub struct History {
     /// each clone.
     #[serde(default)]
     pub real_bytes: bool,
+    /// The seconds after which things count as old, when the person moved the
+    /// slider. Without it each rule has its own limit.
+    #[serde(default)]
+    pub old_after: Option<u64>,
 }
 
 const KEPT_SCANS: usize = 120;

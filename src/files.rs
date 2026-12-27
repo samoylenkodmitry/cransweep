@@ -1,0 +1,743 @@
+//! Big files that nobody touched for long, under the home folder and on the
+//! attached disks. Each can be the only copy, so none starts with a tick.
+//! The walks run beside the other rules: a slow disk holds up nothing else.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::os::darwin::fs::MetadataExt as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::disks::{self, Mount};
+use crate::fsutil::{self, bytes, name, tilde};
+use crate::model::{Action, Item, Line, Stamp};
+use crate::patch;
+use crate::rules::{self, Env};
+
+/// The rules of this module.
+pub const AT_HOME: &str = "big-files";
+pub const ON_DISKS: &str = "disk-files";
+
+/// The space on disk from which a file is big.
+const BIG: u64 = 100_000_000;
+
+/// The root of a walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Home,
+    Disk,
+}
+
+// The folders of home that hold the data of apps, that other rules own or
+// that hold the chats of agents and saved work.
+const NOT_AT_HOME: &[&str] = &[
+    "Library",
+    "Applications",
+    ".Trash",
+    ".cargo",
+    ".rustup",
+    ".gradle",
+    ".npm",
+    ".bun",
+    ".m2",
+    ".cocoapods",
+    ".pub-cache",
+    ".dartServer",
+    ".espressif",
+    ".codex",
+    ".gemini",
+    ".claude",
+    "ci-cache",
+    "actions-runner",
+    "go",
+    patch::FOLDER,
+];
+// The folders of macOS on a disk that it can start from. Those with a dot
+// belong to macOS on each disk.
+const NOT_ON_DISKS: &[&str] = &[
+    "System",
+    "Library",
+    "Applications",
+    "private",
+    "usr",
+    "System Volume Information",
+    "$RECYCLE.BIN",
+];
+const NOT_ANYWHERE: &[&str] = &["node_modules", "site-packages", ".git", ".svn", ".hg"];
+// Folders that Finder shows as one file: apps, libraries of photos and films,
+// projects of editors and the disks of virtual machines. A file that goes
+// from the inside breaks the whole.
+const PACKAGES: &[&str] = &[
+    "app",
+    "appex",
+    "framework",
+    "xcframework",
+    "bundle",
+    "plugin",
+    "kext",
+    "xctoolchain",
+    "platform",
+    "sdk",
+    "simruntime",
+    "xcarchive",
+    "dsym",
+    "mlpackage",
+    "mlmodelc",
+    "photoslibrary",
+    "photolibrary",
+    "migratedphotolibrary",
+    "aplibrary",
+    "tvlibrary",
+    "musiclibrary",
+    "imovielibrary",
+    "fcpbundle",
+    "logicx",
+    "band",
+    "lrdata",
+    "lrlibrary",
+    "cocatalog",
+    "sparsebundle",
+    "backupbundle",
+    "utm",
+    "pvm",
+    "vmwarevm",
+    "avd",
+    "download",
+];
+
+/// Whether the walk from `root` leaves out the folder `child` of `parent`.
+fn stays_out(place: Place, root: &Path, parent: &Path, child: &str) -> bool {
+    let at_root = parent == root
+        && match place {
+            Place::Home => NOT_AT_HOME.contains(&child),
+            Place::Disk => child.starts_with('.') || NOT_ON_DISKS.contains(&child),
+        };
+    // The library of a user on a disk with another macOS.
+    let of_user = child == "Library"
+        && parent
+            .parent()
+            .is_some_and(|users| name(users) == "Users" && users.parent() == Some(root));
+    let package = child.rsplit_once('.').is_some_and(|(stem, ending)| {
+        !stem.is_empty() && PACKAGES.contains(&ending.to_ascii_lowercase().as_str())
+    });
+    at_root
+        || of_user
+        || package
+        || NOT_ANYWHERE.contains(&child)
+        || rules::build_kind(parent, child).is_some()
+}
+
+/// Whether a walk could have found the file `path`: it is in the home folder
+/// or on one of `disks`, and no folder on the way stays out or is a link.
+pub fn in_reach(path: &Path, home: &Path, disks: &[Mount]) -> bool {
+    let (place, root) = if path.starts_with(home) {
+        (Place::Home, home)
+    } else if let Some(disk) = disks.iter().find(|disk| path.starts_with(&disk.path)) {
+        (Place::Disk, disk.path.as_path())
+    } else {
+        return false;
+    };
+    let Some((folder, below)) = path
+        .parent()
+        .and_then(|folder| Some((folder, folder.strip_prefix(root).ok()?)))
+    else {
+        return false;
+    };
+    let straight = match (root.canonicalize(), folder.canonicalize()) {
+        (Ok(root), Ok(folder)) => root.join(below) == folder,
+        _ => false,
+    };
+    straight
+        && folder
+            .ancestors()
+            .take_while(|folder| *folder != root)
+            .all(|folder| {
+                folder
+                    .parent()
+                    .is_some_and(|parent| !stays_out(place, root, parent, &name(folder)))
+            })
+}
+
+#[derive(Default)]
+struct Walk {
+    files: Vec<(PathBuf, fs::Metadata)>,
+    /// The folders right below the root that macOS does not let Cransweep read.
+    refused: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+struct Folders {
+    waiting: Vec<PathBuf>,
+    /// The folders that a thread reads now. They can bring more.
+    open: usize,
+}
+
+const READERS: usize = 6;
+
+// Finds the big files under `root` on its own disk. It follows no symbolic
+// link and enters no folder where something else is mounted. `beat` counts the
+// folders that it read.
+fn walk(place: Place, root: &Path, mounts: &HashSet<PathBuf>, beat: &AtomicU64) -> Walk {
+    let folders = Mutex::new(Folders {
+        waiting: vec![root.to_path_buf()],
+        open: 0,
+    });
+    let changed = Condvar::new();
+    let found = Mutex::new(Walk::default());
+    let next = || {
+        let mut folders = folders.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(folder) = folders.waiting.pop() {
+                folders.open += 1;
+                return Some(folder);
+            }
+            if folders.open == 0 {
+                return None;
+            }
+            folders = changed
+                .wait(folders)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    };
+    let read = || {
+        leave_the_cloud();
+        while let Some(folder) = next() {
+            let listed = list(place, root, &folder, mounts);
+            beat.fetch_add(1, Ordering::Relaxed);
+            let (children, files, refused) = match listed {
+                Ok((children, files)) => (children, files, None),
+                Err(error) => {
+                    let near = folder == root || folder.parent() == Some(root);
+                    let refused = near && error.kind() == io::ErrorKind::PermissionDenied;
+                    (Vec::new(), Vec::new(), refused.then_some(folder))
+                }
+            };
+            if !files.is_empty() || refused.is_some() {
+                let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
+                found.files.extend(files);
+                found.refused.extend(refused);
+            }
+            let mut folders = folders.lock().unwrap_or_else(PoisonError::into_inner);
+            folders.waiting.extend(children);
+            folders.open -= 1;
+            drop(folders);
+            changed.notify_all();
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..READERS {
+            scope.spawn(read);
+        }
+    });
+    found.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+// iCloud can keep only the name of a folder on this Mac. A read of it then
+// waits for the server. With this policy the read fails at once for the thread
+// that calls it, and the walk goes on.
+fn leave_the_cloud() {
+    // The names in <sys/resource.h>: IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+    // IOPOL_SCOPE_THREAD and IOPOL_MATERIALIZE_DATALESS_FILES_OFF.
+    const MATERIALIZE: libc::c_int = 3;
+    const THREAD: libc::c_int = 1;
+    const OFF: libc::c_int = 1;
+    unsafe extern "C" {
+        fn setiopolicy_np(
+            kind: libc::c_int,
+            scope: libc::c_int,
+            policy: libc::c_int,
+        ) -> libc::c_int;
+    }
+    // SAFETY: the call takes three numbers and changes only this thread.
+    if unsafe { setiopolicy_np(MATERIALIZE, THREAD, OFF) } != 0 {
+        log::warn!("cransweep: a walk can wait for iCloud");
+    }
+}
+
+type Listed = (Vec<PathBuf>, Vec<(PathBuf, fs::Metadata)>);
+
+// The folders to walk and the big files of `folder`.
+fn list(place: Place, root: &Path, folder: &Path, mounts: &HashSet<PathBuf>) -> io::Result<Listed> {
+    let mut children = Vec::new();
+    let mut files = Vec::new();
+    // A bare repository has these three entries.
+    let mut bare = 0;
+    for entry in fs::read_dir(folder)?.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let entry_name = entry.file_name();
+        if ["HEAD", "objects", "refs"]
+            .iter()
+            .any(|part| entry_name == *part)
+        {
+            bare += 1;
+        }
+        // Tools mark their caches and build output with this file.
+        if entry_name == "CACHEDIR.TAG" || bare == 3 {
+            return Ok(Listed::default());
+        }
+        if kind.is_dir() {
+            let path = entry.path();
+            if !stays_out(place, root, folder, &entry_name.to_string_lossy())
+                && !mounts.contains(&path)
+            {
+                children.push(path);
+            }
+        } else if kind.is_file()
+            && let Ok(meta) = entry.metadata()
+            // The blocks of a file with a second name stay in use.
+            && meta.nlink() == 1
+            && meta.blocks() * 512 >= BIG
+        {
+            files.push((entry.path(), meta));
+        }
+    }
+    Ok((children, files))
+}
+
+/// The big files under the home folder, of any age.
+pub fn at_home(env: &Env) -> Vec<Item> {
+    let walk = walk(Place::Home, &env.home, &env.mounts, &AtomicU64::new(0));
+    refused(env, AT_HOME, &walk);
+    items(AT_HOME, walk)
+}
+
+// A disk that gives no folder for this long does not answer any more.
+const SILENCE: Duration = Duration::from_secs(60);
+
+/// The big files on the attached disks, of any age.
+pub fn on_disks(env: &Env) -> Vec<Item> {
+    let walks: Vec<_> = disks::attached()
+        .into_iter()
+        .map(|disk| {
+            let beat = Arc::new(AtomicU64::new(0));
+            let (sender, answer) = mpsc::channel();
+            let (root, mounts, count) = (disk.path.clone(), env.mounts.clone(), Arc::clone(&beat));
+            // The thread of a disk that never answers stays behind.
+            std::thread::spawn(move || {
+                let space = space(&root);
+                let walk = (!disks::holds_backups(&root))
+                    .then(|| walk(Place::Disk, &root, &mounts, &count));
+                let _ = sender.send((space, walk));
+            });
+            (disk.path, beat, answer)
+        })
+        .collect();
+    let mut found = Vec::new();
+    for (root, beat, answer) in walks {
+        let disk = name(&root);
+        match wait(&beat, &answer, SILENCE) {
+            Some((_, None)) => env.tell(
+                ON_DISKS,
+                format!("{disk} holds backups of Time Machine, so Cransweep leaves it out."),
+            ),
+            Some((space, Some(walk))) => {
+                env.tell(ON_DISKS, space);
+                refused(env, ON_DISKS, &walk);
+                found.extend(items(ON_DISKS, walk));
+            }
+            None => env.tell(
+                ON_DISKS,
+                format!("{disk} does not answer, or macOS waits for your permission to read it."),
+            ),
+        }
+    }
+    found
+}
+
+// The free space of the disk at `root`.
+fn space(root: &Path) -> Line {
+    let disk = fsutil::disk_of(root);
+    Line {
+        text: format!(
+            "{} has {} free of {}.",
+            name(root),
+            bytes(disk.free),
+            bytes(disk.total)
+        ),
+        space_of: Some(root.to_path_buf()),
+    }
+}
+
+/// `line` with the free space of its disk as it is now.
+pub fn told_again(line: &Line) -> Line {
+    match &line.space_of {
+        Some(root) => space(root),
+        None => line.clone(),
+    }
+}
+
+// The answer of a thread, or `None` when its `beat` stands still for `silence`.
+fn wait<T>(beat: &AtomicU64, answer: &mpsc::Receiver<T>, silence: Duration) -> Option<T> {
+    let mut last = beat.load(Ordering::Relaxed);
+    loop {
+        match answer.recv_timeout(silence) {
+            Ok(answer) => return Some(answer),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let now = beat.load(Ordering::Relaxed);
+                if now == last {
+                    return None;
+                }
+                last = now;
+            }
+        }
+    }
+}
+
+fn refused(env: &Env, rule: &'static str, walk: &Walk) {
+    for folder in &walk.refused {
+        env.tell(
+            rule,
+            format!(
+                "macOS does not let Cransweep read {}. System Settings > Privacy & Security > \
+                 Files & Folders allows it.",
+                tilde(folder)
+            ),
+        );
+    }
+}
+
+fn items(rule: &str, walk: Walk) -> Vec<Item> {
+    walk.files
+        .into_iter()
+        .map(|(path, meta)| item(rule, path, &meta))
+        .collect()
+}
+
+fn item(rule: &str, path: PathBuf, meta: &fs::Metadata) -> Item {
+    let mut item = Item::new(
+        rule,
+        &path.to_string_lossy(),
+        name(&path),
+        Action::RemoveFile {
+            path: path.clone(),
+            seen: Stamp::of(meta),
+        },
+    )
+    .optional(true);
+    item.loose = true;
+    item.bytes = meta.blocks() * 512;
+    item.newest = last_touch(meta);
+    item
+}
+
+// The last time that something wrote, read, moved or copied the file. A file
+// from an old archive keeps its old dates, but the date of its entry in the
+// file system is new.
+fn last_touch(meta: &fs::Metadata) -> Option<SystemTime> {
+    let entry = u64::try_from(meta.ctime())
+        .ok()
+        .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
+    meta.modified().ok().max(meta.accessed().ok()).max(entry)
+}
+
+/// The files of `known` as they are now, with what keeps them and what the
+/// person should know. A file that went away is left out.
+pub fn look_again(env: &Env, known: &[Item]) -> Vec<Item> {
+    if known.is_empty() {
+        return Vec::new();
+    }
+    let open = env.open_paths();
+    fsutil::parallel(known, |known| {
+        let Action::RemoveFile { path, .. } = &known.action else {
+            return None;
+        };
+        let meta = fs::symlink_metadata(path)
+            .ok()
+            .filter(fs::Metadata::is_file)?;
+        let (rule, _) = known.id.split_once(':')?;
+        let item = item(rule, path.clone(), &meta);
+        let note = note(env, path, &meta, item.bytes);
+        let item = item.busy(kept(&open, path, &meta));
+        Some(match note {
+            Some(note) => item.with_note(note),
+            None => item,
+        })
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+// Why the file stays, whatever its age is.
+fn kept(open: &HashMap<&str, &str>, path: &Path, meta: &fs::Metadata) -> Option<String> {
+    const LOCKS: u32 = libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND;
+    if open.is_empty() {
+        return Some("the list of open files is not known".to_owned());
+    }
+    if meta.st_flags() & LOCKS != 0 {
+        return Some("it is locked".to_owned());
+    }
+    if !path.parent().is_some_and(fsutil::writable) {
+        return Some("you have no permission to delete in its folder".to_owned());
+    }
+    open.get(path.to_string_lossy().as_ref())
+        .map(|program| format!("{program} has it open"))
+}
+
+fn note(env: &Env, path: &Path, meta: &fs::Metadata, size: u64) -> Option<String> {
+    let hidden = path
+        .strip_prefix(&env.home)
+        .unwrap_or(path)
+        .components()
+        .any(|part| part.as_os_str().to_string_lossy().starts_with('.'));
+    let freed = fsutil::freed_by_delete(path, meta);
+    let mut notes = Vec::new();
+    if hidden {
+        notes.push("A program keeps it in a hidden folder and can need it.".to_owned());
+    }
+    if freed < size / 10 * 9 {
+        notes.push(format!(
+            "A copy or a snapshot shares its blocks. A delete frees only {}.",
+            bytes(freed)
+        ));
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::Rule;
+    use crate::rules::tests::{env, process};
+
+    // A home folder with one big file. APFS clones the others from it, so they
+    // take no space.
+    struct Files {
+        root: PathBuf,
+        first: PathBuf,
+    }
+
+    impl Files {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("cransweep-files-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            let first = root.join("first.mov");
+            fs::write(&first, vec![1; BIG as usize]).unwrap();
+            Self { root, first }
+        }
+
+        fn add(&self, path: &str) -> PathBuf {
+            let path = self.root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::copy(&self.first, &path).unwrap();
+            path
+        }
+
+        fn env(&self) -> Env {
+            env(&self.root, vec![process("zsh", None)])
+        }
+    }
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn rule() -> &'static Rule {
+        rules::rule(AT_HOME).unwrap()
+    }
+
+    fn labels(items: &[Item]) -> Vec<&str> {
+        let mut labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        labels.sort_unstable();
+        labels
+    }
+
+    #[test]
+    fn a_walk_finds_big_files_and_leaves_the_data_of_apps() {
+        let files = Files::new("walk");
+        files.add("Downloads/deep/er/disk.iso");
+        files.add(".lmstudio/models/model.gguf");
+        for path in [
+            "Library/Caches/data.db",
+            ".Trash/film.mov",
+            ".codex/sessions/chat.jsonl",
+            "unmerged/app/work.patch",
+            "code/.git/objects/pack/big.pack",
+            "code/node_modules/tool/tool.node",
+            "Pictures/Photos Library.photoslibrary/originals/1/film.mov",
+            "Machines/Linux.utm/Data/disk.qcow2",
+            "code/target/debug/app",
+        ] {
+            files.add(path);
+        }
+        fs::write(files.root.join("code/Cargo.toml"), b"[package]").unwrap();
+        let cache = files.add("output/debug/app");
+        fs::write(files.root.join("output/CACHEDIR.TAG"), b"Signature").unwrap();
+        let mounted = files.add("share/film.mov");
+        // A small file, a sparse one, one with two names and a link.
+        fs::write(files.root.join("small.mov"), b"x").unwrap();
+        let sparse = fs::File::create(files.root.join("sparse.img")).unwrap();
+        sparse.set_len(10 * BIG).unwrap();
+        let twice = files.add("twice.mov");
+        fs::hard_link(&twice, files.root.join("second.mov")).unwrap();
+        std::os::unix::fs::symlink(&files.first, files.root.join("link.mov")).unwrap();
+
+        let mut env = files.env();
+        env.mounts.insert(mounted.parent().unwrap().to_path_buf());
+        let found = at_home(&env);
+        assert_eq!(labels(&found), ["disk.iso", "first.mov", "model.gguf"]);
+        assert!(env.told(AT_HOME).is_empty());
+        // The guard of a delete agrees with the walk.
+        for item in &found {
+            assert!(in_reach(&item.paths[0], &files.root, &[]), "{}", item.id);
+        }
+        for path in ["Library/Caches/data.db", "code/.git/objects/pack/big.pack"] {
+            assert!(
+                !in_reach(&files.root.join(path), &files.root, &[]),
+                "{path}"
+            );
+        }
+        assert!(!in_reach(&files.root, &files.root, &[]));
+        assert!(!in_reach(&cache, Path::new("/Users/other"), &[]));
+    }
+
+    #[test]
+    fn a_file_has_a_row_only_when_it_is_old_and_never_a_tick() {
+        let files = Files::new("age");
+        let open = files.add("open.mov");
+        let locked = files.add("locked.mov");
+        files.add(".models/model.gguf");
+        let lock = |flag: &str| {
+            let status = std::process::Command::new("chflags")
+                .arg(flag)
+                .arg(&locked)
+                .status();
+            assert!(status.unwrap().success());
+        };
+        lock("uchg");
+        let foreign = files.add("foreign/foreign.mov");
+        let permit = |mode: u32| {
+            let permissions = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            fs::set_permissions(foreign.parent().unwrap(), permissions).unwrap();
+        };
+        permit(0o555);
+        let lsof = format!("p7\ncEditor\nn{}\n", open.display());
+        let mut env = files.env().with_open_files(lsof);
+        let rows = |env: &Env, age| crate::store::scan_rule(rule(), env, age);
+        let days = |days: u64| Duration::from_secs(days * 86_400);
+        assert!(rows(&env, None).is_empty());
+        env.now = SystemTime::now() + days(10);
+        assert!(rows(&env, None).is_empty());
+        assert_eq!(rows(&env, Some(days(7))).len(), 5);
+        env.now = SystemTime::now() + days(40);
+        assert!(rows(&env, Some(days(365))).is_empty());
+        let items = rows(&env, None);
+        lock("nouchg");
+        permit(0o755);
+        assert_eq!(
+            labels(&items),
+            [
+                "first.mov",
+                "foreign.mov",
+                "locked.mov",
+                "model.gguf",
+                "open.mov"
+            ]
+        );
+        assert!(items.iter().all(|item| item.optional), "{items:#?}");
+        let by = |label: &str| items.iter().find(|item| item.label == label).unwrap();
+        assert_eq!(by("first.mov").busy, None);
+        assert_eq!(by("open.mov").busy.as_deref(), Some("Editor has it open"));
+        assert_eq!(by("locked.mov").busy.as_deref(), Some("it is locked"));
+        let foreign = by("foreign.mov").busy.as_deref();
+        assert_eq!(
+            foreign,
+            Some("you have no permission to delete in its folder")
+        );
+        let note = by("model.gguf").note.as_deref().unwrap();
+        assert!(
+            note.starts_with("A program keeps it in a hidden folder"),
+            "{note}"
+        );
+        assert!(note.contains("shares its blocks"), "{note}");
+    }
+
+    // A file from an old archive has old dates, but it came here now.
+    #[test]
+    fn a_file_with_old_dates_that_came_now_is_young() {
+        let files = Files::new("dates");
+        let old = SystemTime::now() - Duration::from_secs(400 * 86_400);
+        let dates = fs::FileTimes::new().set_modified(old).set_accessed(old);
+        fs::File::options()
+            .write(true)
+            .open(&files.first)
+            .unwrap()
+            .set_times(dates)
+            .unwrap();
+        let meta = fs::metadata(&files.first).unwrap();
+        assert_eq!(meta.modified().unwrap(), old);
+        assert!(last_touch(&meta).unwrap() > old + Duration::from_secs(399 * 86_400));
+    }
+
+    #[test]
+    fn disks_keep_the_folders_of_macos() {
+        let files = Files::new("disk");
+        let root = files.root.join("Stick");
+        let disk = Mount {
+            path: root.clone(),
+            source: "/dev/disk9s1".to_owned(),
+            kind: "exfat".to_owned(),
+            local: true,
+            writable: true,
+            visible: true,
+        };
+        let home = Path::new("/Users/me");
+        let reach = |path: &str| {
+            let path = files.add(path);
+            in_reach(&path, home, std::slice::from_ref(&disk))
+        };
+        assert!(reach("Stick/film.mov"));
+        assert!(reach("Stick/Films/2019/film.mov"));
+        for path in [
+            "Stick/.Spotlight-V100/index.db",
+            "Stick/System/film.mov",
+            "Stick/Users/me/Library/film.mov",
+            "Stick/Backup.sparsebundle/bands/1",
+            "Stick2/film.mov",
+        ] {
+            assert!(!reach(path), "{path}");
+        }
+        let link = root.join("link");
+        std::os::unix::fs::symlink(root.join("Films"), &link).unwrap();
+        assert!(!in_reach(
+            &link.join("2019/film.mov"),
+            home,
+            std::slice::from_ref(&disk)
+        ));
+        assert!(!in_reach(&root, home, &[disk]));
+        let walk = walk(Place::Disk, &root, &HashSet::new(), &AtomicU64::new(0));
+        assert_eq!(walk.files.len(), 2, "{:?}", walk.files);
+    }
+
+    #[test]
+    fn a_silent_disk_does_not_hold_the_scan() {
+        let beat = AtomicU64::new(0);
+        let short = Duration::from_millis(100);
+        let (sender, answer) = mpsc::channel::<u8>();
+        assert_eq!(wait(&beat, &answer, short), None);
+        // A slow one that still reads folders gets its time.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..10 {
+                    beat.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                sender.send(7).unwrap();
+            });
+            assert_eq!(wait(&beat, &answer, short), Some(7));
+        });
+    }
+}

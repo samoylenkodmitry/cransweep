@@ -4,13 +4,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use crate::checkout::{self, Kind, Progress};
+use crate::disks;
+use crate::files;
 use crate::fsutil::{self, Process, Size, name, output, subdirs, tilde};
 use crate::icons;
-use crate::model::{Action, Category, Item};
+use crate::model::{Action, Category, Item, Line};
 use crate::nuke;
 use crate::patch;
 use crate::repeats::{self, ProjectCopy, Series};
@@ -20,20 +22,74 @@ pub struct Env {
     pub home: PathBuf,
     pub now: SystemTime,
     pub processes: Vec<Process>,
+    /// The folders where something is mounted. No walk enters them: the
+    /// server of a share can be gone, and a read then waits for minutes.
+    pub mounts: HashSet<PathBuf>,
     tree: OnceLock<Tree>,
     open_files: OnceLock<String>,
+    /// The sizes that a rule measured to choose its items.
+    measured: Mutex<HashMap<PathBuf, Size>>,
+    /// Lines for the cards of the rules, such as a folder without permission.
+    told: Mutex<BTreeMap<&'static str, Vec<Line>>>,
 }
 
 impl Env {
     pub fn read() -> Self {
-        let now = SystemTime::now();
+        let now = SystemTime::now() + later();
         Self {
             home: fsutil::home(),
             now,
             processes: fsutil::processes(now),
+            mounts: disks::mounts()
+                .into_iter()
+                .map(|mount| mount.path)
+                .collect(),
             tree: OnceLock::new(),
             open_files: OnceLock::new(),
+            measured: Mutex::default(),
+            told: Mutex::default(),
         }
+    }
+
+    /// An environment where `open` is the text of `lsof`.
+    #[cfg(test)]
+    pub(crate) fn with_open_files(mut self, open: String) -> Self {
+        self.open_files = OnceLock::from(open);
+        self
+    }
+
+    /// Puts `line` on the card of `rule`.
+    pub fn tell(&self, rule: &'static str, line: impl Into<Line>) {
+        self.told
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(rule)
+            .or_default()
+            .push(line.into());
+    }
+
+    /// The lines for the card of `rule`.
+    pub fn told(&self, rule: &str) -> Vec<Line> {
+        self.told
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(rule)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Each open file with the program that has it open.
+    pub(crate) fn open_paths(&self) -> HashMap<&str, &str> {
+        let mut program = "";
+        let mut open = HashMap::new();
+        for line in self.open_files().lines() {
+            if let Some(name) = line.strip_prefix('c') {
+                program = name;
+            } else if let Some(path) = line.strip_prefix('n') {
+                open.entry(path).or_insert(program);
+            }
+        }
+        open
     }
 
     // The list of open files. The first rule that asks runs `lsof`.
@@ -44,12 +100,18 @@ impl Env {
 
     // The projects under home. The first rule that asks walks the folders.
     pub(crate) fn tree(&self) -> &Tree {
-        self.tree.get_or_init(|| Tree::walk(&self.home))
+        self.tree
+            .get_or_init(|| Tree::walk(&self.home, &self.mounts))
     }
 
     /// The size of `path`. A build folder that several rules cover, such as
     /// one in a worktree, is measured once for each scan.
     pub fn measure(&self, path: &Path) -> Size {
+        let mut measured = self.measured.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(size) = measured.remove(path) {
+            return size;
+        }
+        drop(measured);
         let sizes = match self.tree.get() {
             Some(tree) => &tree.sizes,
             None => return fsutil::measure(path),
@@ -194,6 +256,33 @@ impl Env {
     }
 }
 
+// The robots make files and need them old. $CRANSWEEP_LATER puts the clock of
+// the scans ahead by this many seconds. The app that people get has no such
+// switch.
+fn later() -> Duration {
+    #[cfg(feature = "robot")]
+    if let Some(seconds) = std::env::var("CRANSWEEP_LATER")
+        .ok()
+        .and_then(|text| text.parse().ok())
+    {
+        return Duration::from_secs(seconds);
+    }
+    Duration::ZERO
+}
+
+/// How long the items of a rule stay after their last change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keeps {
+    /// The date says nothing about the items.
+    Nothing,
+    /// A change this recent means that something works with the item now. The
+    /// slider does not move this limit.
+    InUse(Duration),
+    /// An item without a change for this long is old. The slider sets another
+    /// limit.
+    Young(Duration),
+}
+
 /// One kind of trash. Two rules are the same when their ids are.
 #[derive(Clone)]
 pub struct Rule {
@@ -203,14 +292,51 @@ pub struct Rule {
     pub icon: &'static str,
     /// What brings the trash back and what a delete costs.
     pub about: &'static str,
-    /// An item with a change this recent counts as in use.
-    pub fresh_for: Option<Duration>,
+    pub keeps: Keeps,
     /// Smaller items are not shown.
     pub min_bytes: u64,
     /// The items can hold the work of the person in git checkouts. A scan
     /// and a delete ask git about each of them.
     pub asks_git: bool,
     pub find: fn(&Env) -> Vec<Item>,
+}
+
+impl Rule {
+    /// Whether the items are big files of the person. Their walk runs beside
+    /// the other rules, and no button ticks them all.
+    pub fn files(&self) -> bool {
+        self.category == Category::Files
+    }
+
+    /// The items of `scanned` as the card lists them at the time `now` of the
+    /// scan, the largest first. Without `age` the limit is that of the rule.
+    /// A young item stays, or has no row when it is a loose one.
+    pub fn listed(&self, scanned: &[Item], now: SystemTime, age: Option<Duration>) -> Vec<Item> {
+        let mut items = match self.keeps {
+            Keeps::Nothing | Keeps::InUse(_) => scanned.to_vec(),
+            Keeps::Young(own) => {
+                let limit = age.unwrap_or(own);
+                let young = |item: &Item| {
+                    item.newest
+                        .filter(|newest| fsutil::younger(now, *newest, limit))
+                };
+                let kept = scanned.iter().filter_map(|item| match young(item) {
+                    Some(_) if item.loose => None,
+                    Some(newest) => Some(item.clone().busy(Some(changed(now, newest)))),
+                    None => Some(item.clone()),
+                });
+                temp_rows(self.id, kept.collect())
+            }
+        };
+        items.retain(|item| item.bytes >= self.min_bytes);
+        items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.label.cmp(&b.label)));
+        items
+    }
+}
+
+/// Why an item with a change at `newest` stays.
+pub fn changed(now: SystemTime, newest: SystemTime) -> String {
+    format!("changed {}", fsutil::ago(now, newest))
 }
 
 impl PartialEq for Rule {
@@ -221,6 +347,12 @@ impl PartialEq for Rule {
 
 const MB: u64 = 1_000_000;
 
+// The limits that the slider replaces. Work on a checkout pauses for less
+// than a night.
+const CHECKOUTS_KEEP: Duration = Duration::from_secs(8 * 3_600);
+const TEMP_KEEPS: Duration = Duration::from_secs(24 * 3_600);
+const FILES_KEEP: Duration = Duration::from_secs(30 * 24 * 3_600);
+
 pub const RULES: &[Rule] = &[
     Rule {
         id: "builds",
@@ -230,7 +362,7 @@ pub const RULES: &[Rule] = &[
         about: "The build output of Cargo, Gradle, CMake, SwiftPM and Flutter projects, the \
                 import caches of Godot and npm packages. The next build makes them again \
                 and takes longer once.",
-        fresh_for: Some(Duration::from_secs(20 * 60)),
+        keeps: Keeps::InUse(Duration::from_secs(20 * 60)),
         min_bytes: 10 * MB,
         asks_git: true,
         find: builds,
@@ -240,10 +372,9 @@ pub const RULES: &[Rule] = &[
         title: "Codex worktrees",
         category: Category::Agents,
         icon: icons::AGENT,
-        about: "Worktrees that Codex made for its tasks. A worktree stays for 8 hours after \
-                its last change. One with uncommitted files or commits on no branch has no \
-                tick. Its delete saves that work as patches first.",
-        fresh_for: Some(Duration::from_secs(8 * 3_600)),
+        about: "Worktrees that Codex made for its tasks. One with uncommitted files or commits \
+                on no branch has no tick. Its delete saves that work as patches first.",
+        keeps: Keeps::Young(CHECKOUTS_KEEP),
         min_bytes: 0,
         asks_git: true,
         find: codex_worktrees,
@@ -254,10 +385,9 @@ pub const RULES: &[Rule] = &[
         category: Category::Checkouts,
         icon: icons::BRANCH,
         about: "Extra checkouts that git worktree made. A branch stays in its repository when \
-                its worktree goes. Merged ones have a tick. A worktree stays for 8 hours \
-                after its last change. One with uncommitted files or commits on no branch has \
-                no tick. Its delete saves that work as patches first.",
-        fresh_for: Some(Duration::from_secs(8 * 3_600)),
+                its worktree goes. Merged ones have a tick. One with uncommitted files or \
+                commits on no branch has no tick. Its delete saves that work as patches first.",
+        keeps: Keeps::Young(CHECKOUTS_KEEP),
         min_bytes: 0,
         asks_git: true,
         find: worktrees,
@@ -268,11 +398,10 @@ pub const RULES: &[Rule] = &[
         category: Category::Checkouts,
         icon: icons::COPY,
         about: "Second clones of a repository that has another clone on this Mac. A clone \
-                stays while it holds a stash and for 8 hours after its last change. None has \
-                a tick, so pick the ones you no longer need. The delete of a clone first \
-                saves uncommitted files and commits that the server did not have at the last \
-                fetch as patches.",
-        fresh_for: Some(Duration::from_secs(8 * 3_600)),
+                stays while it holds a stash. None has a tick, so pick the ones you no longer \
+                need. The delete of a clone first saves uncommitted files and commits that \
+                the server did not have at the last fetch as patches.",
+        keeps: Keeps::Young(CHECKOUTS_KEEP),
         min_bytes: 0,
         asks_git: true,
         find: clones,
@@ -284,9 +413,9 @@ pub const RULES: &[Rule] = &[
         icon: icons::COPY,
         about: "Projects outside git where half of the files or more are the same as in another \
                 folder, such as the source that a test run copied. The clone stays. Without a \
-                clone the newest copy stays. A copy also stays for 8 hours after its last \
-                change. None has a tick, so pick the ones you no longer need.",
-        fresh_for: Some(Duration::from_secs(8 * 3_600)),
+                clone the newest copy stays. None has a tick, so pick the ones you no longer \
+                need.",
+        keeps: Keeps::Young(CHECKOUTS_KEEP),
         min_bytes: 20 * MB,
         asks_git: true,
         find: repeats::copies,
@@ -300,7 +429,7 @@ pub const RULES: &[Rule] = &[
                 date, a hash or a number, such as the output of each test run. The newest one \
                 stays. Each of the others can be the only copy of its files, so none has a tick. In a checkout \
                 only folders that git ignores count.",
-        fresh_for: Some(Duration::from_secs(24 * 3_600)),
+        keeps: Keeps::Young(TEMP_KEEPS),
         min_bytes: 40 * MB,
         asks_git: true,
         find: repeats::series,
@@ -311,11 +440,10 @@ pub const RULES: &[Rule] = &[
         category: Category::Agents,
         icon: icons::AGENT,
         about: "Temporary files that Claude Code sessions leave in /private/tmp and the \
-                scratch folders of Antigravity tasks. A folder stays for a day after its last \
-                change. One with a checkout whose work has no copy has no tick. Its delete \
-                saves that work as patches first. macOS never cleans the folders of \
-                Antigravity, so they have no tick.",
-        fresh_for: Some(Duration::from_secs(24 * 3_600)),
+                scratch folders of Antigravity tasks. One with a checkout whose work has no \
+                copy has no tick. Its delete saves that work as patches first. macOS never \
+                cleans the folders of Antigravity, so they have no tick.",
+        keeps: Keeps::Young(TEMP_KEEPS),
         min_bytes: MB,
         asks_git: true,
         find: agent_scratch,
@@ -326,10 +454,9 @@ pub const RULES: &[Rule] = &[
         category: Category::Caches,
         icon: icons::ARCHIVE,
         about: "Files that apps, tests and scripts left in the temporary folders of macOS. \
-                macOS deletes them itself three days after their last use. What changed in \
-                the last day stays. A checkout whose work has no copy has no tick. Its delete \
-                saves that work as patches first.",
-        fresh_for: Some(Duration::from_secs(24 * 3_600)),
+                macOS deletes them itself three days after their last use. A checkout whose \
+                work has no copy has no tick. Its delete saves that work as patches first.",
+        keeps: Keeps::Young(TEMP_KEEPS),
         min_bytes: MB,
         asks_git: true,
         find: temp_files,
@@ -342,7 +469,7 @@ pub const RULES: &[Rule] = &[
         about: "Build caches and runner workspaces of the self-hosted GitHub runners. \
                 The next job clones and builds again. A workspace waits while its runner \
                 works, a cache while any runner does.",
-        fresh_for: None,
+        keeps: Keeps::Nothing,
         min_bytes: MB,
         asks_git: false,
         find: ci,
@@ -354,7 +481,7 @@ pub const RULES: &[Rule] = &[
         icon: icons::GLOBE,
         about: "Copies of Chrome and other apps that macOS makes to check their signature. \
                 The app deletes its copy when it quits normally. Copies from crashes stay.",
-        fresh_for: None,
+        keeps: Keeps::Nothing,
         min_bytes: 0,
         asks_git: false,
         find: browser_clones,
@@ -366,7 +493,7 @@ pub const RULES: &[Rule] = &[
         icon: icons::ARCHIVE,
         about: "Caches in ~/Library/Caches. Each app fills its cache again when it needs it. \
                 A cache of a running app waits.",
-        fresh_for: Some(Duration::from_secs(10 * 60)),
+        keeps: Keeps::InUse(Duration::from_secs(10 * 60)),
         min_bytes: 100 * MB,
         asks_git: false,
         find: app_caches,
@@ -379,7 +506,7 @@ pub const RULES: &[Rule] = &[
         about: "macOS makes one folder for each Metal binary archive that a process opens. \
                 Apps and tests that draw with the GPU leave a new folder at each launch. \
                 Folders changed in the last day stay.",
-        fresh_for: None,
+        keeps: Keeps::Nothing,
         min_bytes: MB,
         asks_git: false,
         find: metal_archives,
@@ -392,7 +519,7 @@ pub const RULES: &[Rule] = &[
         about: "Files that package managers and developer tools keep, such as npm, uv, \
                 Homebrew, NuGet, CocoaPods and LLDB. The tools download or compute them \
                 again. Packages that projects link to have no tick.",
-        fresh_for: Some(Duration::from_secs(10 * 60)),
+        keeps: Keeps::InUse(Duration::from_secs(10 * 60)),
         min_bytes: 50 * MB,
         asks_git: false,
         find: package_caches,
@@ -405,7 +532,7 @@ pub const RULES: &[Rule] = &[
         about: "Git checkouts and crate sources that Cargo unpacked. The next build fetches \
                 the ones it needs. Those that no build used for three days can go at any \
                 time. The others wait while Cargo runs.",
-        fresh_for: None,
+        keeps: Keeps::Nothing,
         min_bytes: MB,
         asks_git: false,
         find: cargo,
@@ -417,7 +544,7 @@ pub const RULES: &[Rule] = &[
         icon: icons::LAYERS,
         about: "Build results, daemon logs and versions other than the two newest. Gradle \
                 makes or downloads them again. Its downloaded dependencies have no tick.",
-        fresh_for: Some(Duration::from_secs(20 * 60)),
+        keeps: Keeps::InUse(Duration::from_secs(20 * 60)),
         min_bytes: MB,
         asks_git: false,
         find: gradle,
@@ -429,7 +556,7 @@ pub const RULES: &[Rule] = &[
         icon: icons::CODE,
         about: "Rust toolchains that no rust-toolchain file pins and no process uses. \
                 rustup installs a toolchain again when a project asks for it.",
-        fresh_for: None,
+        keeps: Keeps::Nothing,
         min_bytes: 0,
         asks_git: false,
         find: rust_toolchains,
@@ -441,7 +568,7 @@ pub const RULES: &[Rule] = &[
         icon: icons::CODE,
         about: "Settings, plugins and logs of Android Studio and JetBrains versions that have \
                 a newer version here and are not installed any more.",
-        fresh_for: Some(Duration::from_secs(7 * 24 * 3_600)),
+        keeps: Keeps::InUse(Duration::from_secs(7 * 24 * 3_600)),
         min_bytes: MB,
         asks_git: false,
         find: old_ides,
@@ -455,7 +582,7 @@ pub const RULES: &[Rule] = &[
                 data of deleted simulators and old device support files. Xcode makes or \
                 downloads them again. A runtime has no tick when macOS can't list the \
                 simulators.",
-        fresh_for: Some(Duration::from_secs(20 * 60)),
+        keeps: Keeps::InUse(Duration::from_secs(20 * 60)),
         min_bytes: MB,
         asks_git: false,
         find: xcode,
@@ -467,10 +594,38 @@ pub const RULES: &[Rule] = &[
         icon: icons::ANDROID,
         about: "NDK and build tools versions older than the two newest and system images \
                 that no emulator uses. The SDK manager downloads them again.",
-        fresh_for: None,
+        keeps: Keeps::Nothing,
         min_bytes: MB,
         asks_git: false,
         find: android,
+    },
+    Rule {
+        id: files::AT_HOME,
+        title: "Big old files",
+        category: Category::Files,
+        icon: icons::HISTORY,
+        about: "Files of 100 MB or more in your folders that nothing changed, read or moved for \
+                long. Each can be the only copy, so none has a tick. The data of apps, the \
+                libraries of Photos and other apps, git repositories and build folders have \
+                no row.",
+        keeps: Keeps::Young(FILES_KEEP),
+        min_bytes: 0,
+        asks_git: false,
+        find: files::at_home,
+    },
+    Rule {
+        id: files::ON_DISKS,
+        title: "Big old files on attached disks",
+        category: Category::Files,
+        icon: icons::DISK,
+        about: "Files of 100 MB or more on USB disks and other attached disks that nothing \
+                changed, read or moved for long. Each can be the only copy, so none has a \
+                tick. Cransweep never reads a network share, a disk image or a disk with \
+                backups of Time Machine.",
+        keeps: Keeps::Young(FILES_KEEP),
+        min_bytes: 0,
+        asks_git: false,
+        find: files::on_disks,
     },
 ];
 
@@ -570,7 +725,7 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
-    fn walk(home: &Path) -> Self {
+    fn walk(home: &Path, mounts: &HashSet<PathBuf>) -> Self {
         let mut builds = Vec::new();
         let mut checkouts = Vec::new();
         let mut projects = Vec::new();
@@ -604,6 +759,9 @@ impl Tree {
             }
             let mut siblings = Vec::new();
             for child in folders {
+                if mounts.contains(&child) {
+                    continue;
+                }
                 let child_name = name(&child);
                 let kind = build_kind(&dir, &child_name)
                     .or_else(|| is_cargo_output(&child).then_some(CARGO_OUTPUT));
@@ -995,13 +1153,9 @@ fn agent_scratch(env: &Env) -> Vec<Item> {
 // The entries of `root` outside its session folders. Agents chose their
 // names, so several sessions can use one.
 fn shared_scratch(env: &Env, root: &Path) -> Vec<Item> {
-    old_temp_entries(
-        env,
-        "agent-scratch",
-        root,
-        "scratch folder of Claude Code",
-        &|entry| fsutil::holds_sessions(&name(entry), &env.home),
-    )
+    temp_entries(env, "agent-scratch", root, &|entry| {
+        fsutil::holds_sessions(&name(entry), &env.home)
+    })
 }
 
 // The scratch folder of each Antigravity task, `brain/<task>/scratch`. The
@@ -1076,7 +1230,6 @@ fn scratch_folders(env: &Env, root: &Path) -> Vec<Item> {
 
 // ---- Temporary files -----------------------------------------------------
 
-const TEMP_KEEPS: Duration = Duration::from_secs(24 * 3_600);
 // An entry this large gets a row of its own.
 const LARGE_TEMP: u64 = 50 * MB;
 // This many entries with one name and other random endings get one row.
@@ -1090,36 +1243,23 @@ fn temp_files(env: &Env) -> Vec<Item> {
     });
     let mut found = Vec::new();
     if let Some(own) = own {
-        found.extend(old_temp_entries(
-            env,
-            RULE,
-            &own,
-            "temporary folder",
-            &|_| false,
-        ));
+        found.extend(temp_entries(env, RULE, &own, &|_| false));
     }
     let agents = fsutil::claude_scratch();
-    found.extend(old_temp_entries(
+    found.extend(temp_entries(
         env,
         RULE,
         Path::new(fsutil::SHARED_TEMP),
-        "shared temporary folder",
         &|entry| entry == agents,
     ));
     found
 }
 
-// The entries of the temporary folder `root` that nothing changed or used in
-// the last day, as items of `rule`: families of ten or more in one item each,
-// large ones and those with a checkout one by one, the rest in one item.
-// `not_mine` tells the entries that something else covers.
-fn old_temp_entries(
-    env: &Env,
-    rule: &str,
-    root: &Path,
-    title: &str,
-    not_mine: &dyn Fn(&Path) -> bool,
-) -> Vec<Item> {
+// The entries of the temporary folder `root` that nothing uses, of any age,
+// as items of `rule`. A large one shows when something uses it. `not_mine`
+// tells the entries that something else covers. `temp_rows` gives the old ones
+// their rows.
+fn temp_entries(env: &Env, rule: &str, root: &Path, not_mine: &dyn Fn(&Path) -> bool) -> Vec<Item> {
     use std::os::unix::fs::MetadataExt;
     // Without both lists nothing is known to be free.
     if env.open_files().is_empty() || env.processes.is_empty() {
@@ -1132,83 +1272,122 @@ fn old_temp_entries(
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|entry| !env.mounts.contains(&entry.path()))
         .filter(|entry| {
-            // A folder is at least as new as its own date.
-            entry.metadata().is_ok_and(|meta| {
-                meta.uid() == home.uid()
-                    && (meta.is_dir() || meta.is_file())
-                    && meta
-                        .modified()
-                        .is_ok_and(|time| !fsutil::younger(env.now, time, TEMP_KEEPS))
-            })
+            entry
+                .metadata()
+                .is_ok_and(|meta| meta.uid() == home.uid() && (meta.is_dir() || meta.is_file()))
         })
         .map(|entry| entry.path())
-        .filter(|path| !not_mine(path))
+        .filter(|path| !not_mine(path) && nuke::guard(path).is_ok())
         .collect();
     let used = env.used_entries(root);
     let sizes = fsutil::parallel(&entries, |entry| fsutil::measure(entry));
     let mut found = Vec::new();
-    let mut single = Vec::new();
-    let mut families: BTreeMap<(String, usize), Vec<(PathBuf, u64)>> = BTreeMap::new();
     for (entry, size) in entries.into_iter().zip(sizes) {
-        let old = size
-            .newest
-            .is_some_and(|newest| !fsutil::younger(env.now, newest, TEMP_KEEPS));
         // An app that still runs can hold a socket for days.
-        if !old || size.socket || nuke::guard(&entry).is_err() {
+        if size.socket || size.bytes == 0 {
             continue;
         }
-        let entry_name = name(&entry);
-        let user = used.get(&entry_name);
-        if !size.repositories.is_empty() || (user.is_some() && size.bytes >= LARGE_TEMP) {
-            found.push(
-                temp_entry(rule, entry).busy(user.map(|program| format!("{program} uses it"))),
-            );
-        } else if user.is_none() && size.bytes > 0 {
-            match family(&entry_name) {
-                Some((stem, length)) => families
-                    .entry((stem.to_owned(), length))
-                    .or_default()
-                    .push((entry, size.bytes)),
-                None => single.push((entry, size.bytes)),
-            }
+        let user = used.get(&name(&entry));
+        let mut item = if !size.repositories.is_empty()
+            || (user.is_some() && size.bytes >= LARGE_TEMP)
+        {
+            temp_entry(rule, entry.clone()).busy(user.map(|program| format!("{program} uses it")))
+        } else if user.is_none() {
+            Item::new(
+                rule,
+                &entry.to_string_lossy(),
+                name(&entry),
+                Action::Remove(vec![entry.clone()]),
+            )
+        } else {
+            continue;
+        };
+        item.loose = true;
+        env.measured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(entry, size);
+        found.push(item);
+    }
+    found
+}
+
+// The rows of the old entries of temporary folders in `items`: families of ten
+// or more in one row each, large ones and those with a checkout one by one, the
+// rest of each folder in one row. Other items keep their rows.
+fn temp_rows(rule: &str, items: Vec<Item>) -> Vec<Item> {
+    let mut rows = Vec::new();
+    let mut single = Vec::new();
+    let mut families: BTreeMap<(PathBuf, String, usize), Vec<Item>> = BTreeMap::new();
+    for item in items {
+        let entry = match &item.action {
+            Action::Remove(paths) if item.loose => paths.first().cloned(),
+            _ => None,
+        };
+        let Some(entry) = entry else {
+            rows.push(item);
+            continue;
+        };
+        let root = entry.parent().unwrap_or(&entry).to_path_buf();
+        match family(&name(&entry)) {
+            Some((stem, length)) => families
+                .entry((root, stem.to_owned(), length))
+                .or_default()
+                .push(item),
+            None => single.push((root, item)),
         }
     }
-    for ((stem, length), members) in families {
-        let bytes: u64 = members.iter().map(|(_, bytes)| bytes).sum();
+    for ((root, stem, length), members) in families {
+        let bytes: u64 = members.iter().map(|item| item.bytes).sum();
         if members.len() < FAMILY || bytes < LARGE_TEMP {
-            single.extend(members);
+            single.extend(members.into_iter().map(|item| (root.clone(), item)));
             continue;
         }
         let label = format!("{} entries whose names start with {stem}", members.len());
-        let paths = members.into_iter().map(|(entry, _)| entry).collect();
-        found.push(
-            Item::new(
-                rule,
-                // Names with endings of another length are a family of their own.
-                &root.join(format!("{stem}{length}")).to_string_lossy(),
-                label,
-                Action::Remove(paths),
-            )
-            .with_detail(tilde(root)),
-        );
+        // Names with endings of another length are a family of their own.
+        let key = root.join(format!("{stem}{length}"));
+        rows.push(one_row(rule, &key, label, &root, members));
     }
-    let mut small = Vec::new();
-    for (entry, bytes) in single {
-        if bytes < LARGE_TEMP {
-            small.push(entry);
-        } else {
-            found.push(temp_entry(rule, entry));
+    let mut small: BTreeMap<PathBuf, Vec<Item>> = BTreeMap::new();
+    for (root, item) in single {
+        if item.bytes < LARGE_TEMP {
+            small.entry(root).or_default().push(item);
+            continue;
         }
+        // The delete asks git once more, as a checkout can come in.
+        let action = Action::RemoveWorktree {
+            path: item.paths[0].clone(),
+        };
+        rows.push(Item { action, ..item });
     }
-    if !small.is_empty() {
-        let label = format!("{} smaller entries of the {title}", small.len());
-        found.push(
-            Item::new(rule, &root.to_string_lossy(), label, Action::Remove(small))
-                .with_detail(tilde(root)),
-        );
+    for (root, members) in small {
+        let title = if rule == "agent-scratch" {
+            "scratch folder of Claude Code"
+        } else if root == Path::new(fsutil::SHARED_TEMP) {
+            "shared temporary folder"
+        } else {
+            "temporary folder"
+        };
+        let label = format!("{} smaller entries of the {title}", members.len());
+        rows.push(one_row(rule, &root, label, &root, members));
     }
-    found
+    rows
+}
+
+// One row for the entries `members` of the folder `root`.
+fn one_row(rule: &str, key: &Path, label: String, root: &Path, members: Vec<Item>) -> Item {
+    let bytes = members.iter().map(|item| item.bytes).sum();
+    let newest = members.iter().filter_map(|item| item.newest).max();
+    let paths = members.into_iter().flat_map(|item| item.paths).collect();
+    let row = Item::new(rule, &key.to_string_lossy(), label, Action::Remove(paths))
+        .with_detail(tilde(root));
+    Item {
+        bytes,
+        newest,
+        ..row
+    }
 }
 
 fn temp_entry(rule: &str, entry: PathBuf) -> Item {
@@ -2357,7 +2536,7 @@ fn avd_images(env: &Env) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::checkout::tests::Fixture;
 
@@ -2536,16 +2715,26 @@ mod tests {
         let command = format!("tail -f {}/used/file", root.display());
         let mut env = env(&fixture.root, vec![process(&command, None)]);
         env.open_files = OnceLock::from(open);
-        let entries = |env: &Env| old_temp_entries(env, "temp-files", &root, "folder", &|_| false);
-        assert!(entries(&env).is_empty());
-        env.now = SystemTime::now() + Duration::from_secs(48 * 3_600);
         let rule = Rule {
             min_bytes: 0,
             ..rule("temp-files").unwrap().clone()
         };
-        let mut items = entries(&env);
+        let entries = |env: &Env, age| {
+            let found = temp_entries(env, "temp-files", &root, &|_| false);
+            rows(&rule, env, found, age)
+        };
+        assert!(entries(&env, None).is_empty());
+        // The slider sets a shorter and a longer limit.
+        env.now = SystemTime::now() + Duration::from_secs(3_600);
+        assert!(entries(&env, None).is_empty());
+        let short = entries(&env, Some(Duration::from_secs(30 * 60)));
+        env.now = SystemTime::now() + Duration::from_secs(48 * 3_600);
+        assert!(entries(&env, Some(Duration::from_secs(72 * 3_600))).is_empty());
+        let items = entries(&env, None);
+        let labels = |items: &[Item]| items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+        assert_eq!(labels(&short), labels(&items));
         assert_eq!(items.len(), 3, "{items:#?}");
-        let small = by_label(&items, "2 smaller entries of the folder");
+        let small = by_label(&items, "2 smaller entries of the temporary folder");
         let mut paths = small.paths.clone();
         paths.sort();
         assert_eq!(paths, [root.join("archive.tar"), root.join("old")]);
@@ -2553,8 +2742,7 @@ mod tests {
         let used = env.used_entries(&root);
         assert_eq!(used["open app"], "Editor");
         assert_eq!(used["used"], "tail");
-        items.retain(|item| item.label == "own");
-        let own = crate::store::check(&rule, &env, items.remove(0));
+        let own = by_label(&items, "own");
         assert_eq!((&own.busy, own.optional, own.saves), (&None, true, true));
         // A plain delete has no step that saves work.
         let mut plain = own.clone();
@@ -2625,22 +2813,25 @@ mod tests {
             old.note
                 .as_deref()
                 .unwrap()
-                .ends_with("It was last used 234 d ago.")
+                .ends_with("It was last used 7 months ago.")
         );
     }
 
-    fn env(home: &Path, processes: Vec<Process>) -> Env {
+    pub(crate) fn env(home: &Path, processes: Vec<Process>) -> Env {
         Env {
             home: home.to_path_buf(),
             now: SystemTime::now(),
             processes,
+            mounts: HashSet::new(),
             tree: OnceLock::new(),
             // One open file outside the folders of the tests.
             open_files: OnceLock::from("p1\ncEditor\nn/etc/hosts\n".to_owned()),
+            measured: Mutex::default(),
+            told: Mutex::default(),
         }
     }
 
-    fn process(command: &str, folder: Option<&Path>) -> Process {
+    pub(crate) fn process(command: &str, folder: Option<&Path>) -> Process {
         Process {
             pid: 0,
             started: SystemTime::now(),
@@ -2657,7 +2848,40 @@ mod tests {
 
     fn after(hours: u64, id: &str, env: &mut Env) -> Vec<Item> {
         env.now = SystemTime::now() + Duration::from_secs(hours * 3_600);
-        crate::store::scan_rule(rule(id).unwrap(), env)
+        crate::store::scan_rule(rule(id).unwrap(), env, None)
+    }
+
+    // The rows for what a rule found.
+    fn rows(rule: &Rule, env: &Env, found: Vec<Item>, age: Option<Duration>) -> Vec<Item> {
+        let checked: Vec<Item> = found
+            .into_iter()
+            .map(|item| crate::store::check(rule, env, item))
+            .collect();
+        rule.listed(&checked, env.now, age)
+    }
+
+    #[test]
+    fn the_slider_moves_the_limit_of_checkouts_and_not_that_of_builds() {
+        let fixture = Fixture::new("rule-age");
+        fixture.worktree("merged");
+        let project = fixture.root.join("code/app");
+        fs::create_dir_all(project.join("target/debug")).unwrap();
+        fs::write(project.join("Cargo.toml"), b"[package]").unwrap();
+        fs::write(project.join("target/debug/app"), vec![1; 12_000_000]).unwrap();
+        let mut env = env(&fixture.root, vec![process("zsh", None)]);
+        env.now = SystemTime::now() + Duration::from_secs(3_600);
+        let busy = |id: &str, age: Option<u64>| {
+            let age = age.map(Duration::from_secs);
+            let items = crate::store::scan_rule(rule(id).unwrap(), &env, age);
+            assert_eq!(items.len(), 1, "{items:#?}");
+            items[0].busy.clone()
+        };
+        let young = Some("changed 1 h ago".to_owned());
+        assert_eq!(busy("worktrees", None), young);
+        assert_eq!(busy("worktrees", Some(30 * 60)), None);
+        assert_eq!(busy("worktrees", Some(365 * 86_400)), young);
+        assert_eq!(busy("builds", None), None);
+        assert_eq!(busy("builds", Some(365 * 86_400)), None);
     }
 
     fn by_label<'a>(items: &'a [Item], label: &str) -> &'a Item {
@@ -2963,9 +3187,15 @@ mod tests {
         let mut env = env(&fixture.root, vec![process("zsh", None)]);
         let open = format!("p7\ncEditor\nn{}/open/film\n", root.display());
         env.open_files = OnceLock::from(open);
-        assert!(shared_scratch(&env, &root).is_empty());
+        let agents = rule("agent-scratch").unwrap();
+        let min = Rule {
+            min_bytes: 0,
+            ..agents.clone()
+        };
+        let entries = |env: &Env| rows(&min, env, shared_scratch(env, &root), None);
+        assert!(entries(&env).is_empty());
         env.now = SystemTime::now() + Duration::from_secs(48 * 3_600);
-        let items = shared_scratch(&env, &root);
+        let items = entries(&env);
         assert_eq!(items.len(), 5, "{items:#?}");
         let ids: HashSet<&String> = items.iter().map(|item| &item.id).collect();
         assert_eq!(ids.len(), items.len(), "{ids:?}");

@@ -41,6 +41,10 @@ cat > "$staging/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>${version}</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSDesktopFolderUsageDescription</key><string>Cransweep looks here for big files that nobody touched for long. It deletes only the files that you tick.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>Cransweep looks here for big files that nobody touched for long. It deletes only the files that you tick.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Cransweep looks here for big files that nobody touched for long. It deletes only the files that you tick.</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>Cransweep looks on attached disks for big files that nobody touched for long. It deletes only the files that you tick.</string>
 </dict>
 </plist>
 PLIST
