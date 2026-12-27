@@ -11,6 +11,7 @@ use std::time::SystemTime;
 use crate::checkout::{self, Kind};
 use crate::fsutil;
 use crate::model::{Action, Item};
+use crate::patch;
 
 /// What a delete did.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -21,6 +22,8 @@ pub struct Outcome {
     pub deleted: usize,
     /// One line for each item that is not gone in full.
     pub errors: Vec<String>,
+    /// The patches with the work of the deleted checkouts.
+    pub saved: Vec<PathBuf>,
 }
 
 /// Where a running delete is, for the window.
@@ -42,8 +45,9 @@ pub struct Progress {
 }
 
 /// Deletes `items` one after another. An item that fails leaves an error
-/// and the next item still runs. `report` hears of each removed entry.
-pub fn nuke(items: &[Item], report: &mut dyn FnMut(&Progress)) -> Outcome {
+/// and the next item still runs. Work without a copy goes to the folder
+/// `patches` first. `report` hears of each removed entry.
+pub fn nuke(items: &[Item], patches: &Path, report: &mut dyn FnMut(&Progress)) -> Outcome {
     let mut outcome = Outcome::default();
     let mut progress = Progress {
         items: items.len(),
@@ -55,7 +59,7 @@ pub fn nuke(items: &[Item], report: &mut dyn FnMut(&Progress)) -> Outcome {
         progress.label = item.label.clone();
         report(&progress);
         let before = progress.freed;
-        let failures = run(&item.action, &mut progress, report);
+        let failures = run(item, patches, &mut outcome.saved, &mut progress, report);
         if matches!(item.action, Action::Run(_)) && failures.is_empty() {
             progress.freed += item.bytes;
             progress.passed += item.bytes;
@@ -81,9 +85,17 @@ fn describe(label: &str, failures: &[String]) -> String {
     }
 }
 
-// Runs `action` and returns what failed. Every path of the action is tried.
-fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progress)) -> Vec<String> {
+// Runs the action of `item` and returns what failed. Every path of the
+// action is tried. The new patches in the folder `patches` join `saved`.
+fn run(
+    item: &Item,
+    patches: &Path,
+    saved: &mut Vec<PathBuf>,
+    progress: &mut Progress,
+    report: &mut dyn FnMut(&Progress),
+) -> Vec<String> {
     let mut failures = Vec::new();
+    let action = &item.action;
     match action {
         Action::Remove(paths) => {
             for path in paths {
@@ -103,9 +115,34 @@ fn run(action: &Action, progress: &mut Progress, report: &mut dyn FnMut(&Progres
             }
             // Other deletes can run for minutes between the scan and here.
             let repositories = fsutil::measure(path).repositories;
-            if let Some(reason) = checkout::review(path, &repositories, kept).blocker {
+            let review = checkout::review(path, &repositories, kept);
+            if let Some(reason) = &review.blocker {
                 failures.push(format!("it stays, {reason}"));
                 return failures;
+            }
+            // The guard comes before the patches: no patch of a folder that
+            // can't go.
+            if let Err(error) = guard(path) {
+                failures.push(error);
+                return failures;
+            }
+            if !review.unsaved.is_empty() {
+                // The person did not see this work in the window.
+                if !item.saves {
+                    failures.push(format!("it stays, {}", review.reasons()));
+                    return failures;
+                }
+                match patch::save(path, &review.unsaved, patches) {
+                    Ok(files) => saved.extend(files),
+                    Err(error) => {
+                        failures.push(format!("it stays, {error}"));
+                        return failures;
+                    }
+                }
+                if checkout::review(path, &repositories, kept) != review {
+                    failures.push("it stays, it changed during the save".to_owned());
+                    return failures;
+                }
             }
             let trees: Vec<(PathBuf, PathBuf)> = repositories
                 .into_iter()
@@ -364,13 +401,20 @@ fn still_there(kept: &Path, clone: bool) -> bool {
 /// three levels below home, two inside a hidden folder of home, four below
 /// /private/var/folders, the entries of /private/tmp and those of the scratch
 /// folder of Claude Code in it. The scratch folder itself and the folders in
-/// it that hold sessions never go whole.
+/// it that hold sessions never go whole. The folder with the patches never
+/// goes, nor does a part of it.
 pub fn guard(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err(format!("{} is not an absolute path", path.display()));
     }
     if path.components().any(|part| part.as_os_str() == "..") {
         return Err(format!("{} has a parent step", path.display()));
+    }
+    if path.starts_with(patch::folder()) {
+        return Err(format!(
+            "{} holds saved work",
+            fsutil::tilde(&patch::folder())
+        ));
     }
     let home = fsutil::home();
     let depth = |base: &Path| {
@@ -413,6 +457,14 @@ pub fn guard(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    // No test here has work to save, so nothing reaches this folder.
+    fn nuke(items: &[Item], report: &mut dyn FnMut(&Progress)) -> Outcome {
+        let patches = Path::new("/private/var/empty/unmerged");
+        let outcome = super::nuke(items, patches, report);
+        assert_eq!(outcome.saved, Vec::<PathBuf>::new());
+        outcome
+    }
+
     #[test]
     fn guard_refuses_shallow_and_outside_paths() {
         let home = fsutil::home();
@@ -426,6 +478,7 @@ mod tests {
         assert!(guard(&home.join("Library/Caches/JetBrains")).is_ok());
         assert!(guard(&home.join(".npm/_cacache")).is_ok());
         assert!(guard(&home.join("develop/../develop/x")).is_err());
+        assert!(guard(&home.join("unmerged/app/copy")).is_err());
         assert!(
             guard(Path::new(
                 "/private/var/folders/lk/abc/X/com.google.Chrome.code_sign_clone/c1"

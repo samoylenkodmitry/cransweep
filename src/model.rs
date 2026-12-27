@@ -52,7 +52,8 @@ pub enum Action {
     Remove(Vec<PathBuf>),
     /// Deletes a worktree, or a folder with worktrees in it, then the
     /// records of these worktrees in their repositories. The delete asks git
-    /// once more whether work would be lost.
+    /// once more whether work would be lost, and saves it when the item says
+    /// so.
     RemoveWorktree { path: PathBuf },
     /// Deletes a clone of a repository that has another clone, `kept`, or a
     /// copy of the project in `kept`. The delete asks git once more whether
@@ -82,6 +83,9 @@ pub struct Item {
     /// The item starts without a tick: its delete costs more than a new
     /// build or download, so the person picks it.
     pub optional: bool,
+    /// The item holds work without a copy, and its note says which. The
+    /// delete saves that work as patches first.
+    pub saves: bool,
     pub action: Action,
 }
 
@@ -108,6 +112,7 @@ impl Item {
             busy: None,
             note: None,
             optional: false,
+            saves: false,
             action,
         }
     }

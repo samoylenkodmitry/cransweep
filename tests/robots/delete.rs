@@ -3,7 +3,9 @@
 //! The window runs in a scratch home folder with made-up build folders, Codex
 //! worktrees and git worktrees, and with only the rules that look there, so
 //! the robot can't reach the data of the person. A worktree with a file that
-//! is not committed and one that is not merged must be there at the end.
+//! is not committed and one that is not merged must still be there. Then the
+//! robot ticks them and presses Delete once more. The file must be in a patch
+//! in the scratch home folder.
 //!
 //! cargo test --test delete_robot --features robot
 //! The pictures go to $CRANSWEEP_CAPTURES, or target/captures.
@@ -319,6 +321,50 @@ fn check(robot: &Robot, fixture: &Fixture) -> Result<(), String> {
             "the window did not show the queue and the progress: waiting {waiting}, progress {progress}"
         ));
     }
+    delete_with_a_patch(robot, fixture)
+}
+
+// Ticks the two worktrees that stayed and deletes them. One holds a file
+// that is not committed.
+fn delete_with_a_patch(robot: &Robot, fixture: &Fixture) -> Result<(), String> {
+    let title = "Old git worktrees";
+    robot.mouse_move(540.0, 400.0)?;
+    robot.mouse_scroll(0.0, 220.0 - card_top(robot, title)?)?;
+    robot.pump_frames(6)?;
+    for text in ["Show 2 items", "Tick all"] {
+        let button = robot
+            .find_text_bounds_exact(text)?
+            .ok_or_else(|| format!("{title} has no {text}"))?;
+        let (x, y) = center(button);
+        robot.click(x, y)?;
+        robot.pump_frames(6)?;
+    }
+    for text in ["Only here: 1 file is not committed.", "Branch dirty stays"] {
+        if robot.find_text_bounds(text)?.is_none() {
+            save(robot, "4-ticked")?;
+            return Err(format!("no row says: {text}"));
+        }
+    }
+    save(robot, "4-ticked")?;
+    let dirty = fixture.kept[1].clone();
+    nuke_card(robot, title, "Delete")?;
+    wait_for(robot, "the delete with a patch", || {
+        Ok(!dirty.exists()
+            && robot
+                .find_text_by_prefix("Old git worktrees: deleted 2 of 2")?
+                .is_some())
+    })?;
+    robot.pump_frames(4)?;
+    save(robot, "5-saved")?;
+    let patch = fixture.home.join("unmerged/app/dirty.patch");
+    let text = fs::read_to_string(&patch).map_err(|error| format!("no patch: {error}"))?;
+    if !text.contains("+not committed") || !text.contains("b/new.rs") {
+        return Err(format!("the patch lacks the file: {text}"));
+    }
+    if robot.find_text_by_prefix("Saved: ")?.is_none() {
+        return Err("the card does not name the patch".into());
+    }
+    println!("saved the work in {}", patch.display());
     Ok(())
 }
 

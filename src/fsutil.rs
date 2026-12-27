@@ -49,6 +49,10 @@ const NOT_A_CHANGE: [&str; 1] = [".rustc_info.json"];
 // the files of the monitor daemon. A commit, a checkout or a fetch also
 // writes other files there.
 const NOT_A_CHANGE_IN_GIT: [&str; 4] = ["index", MONITOR_FOLDER, "cookies", MONITOR_SOCKET];
+// The dates in this folder of `.git` say nothing about work. Git renews the
+// date of an object that it would write once more, and it packs objects by
+// itself. A commit, a fetch or a stash also writes a ref or a log.
+const GIT_OBJECTS: &str = "objects";
 const MONITOR_FOLDER: &str = "fsmonitor--daemon";
 /// The socket of the daemon that git starts for a checkout when
 /// `core.fsmonitor` is set. The daemon runs for weeks and ends when its
@@ -107,8 +111,9 @@ pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size 
     if is_mount(path, &root) {
         size.mount = Some(path.to_path_buf());
     }
-    let mut stack = vec![(path.to_path_buf(), false)];
-    while let Some((dir, in_git)) = stack.pop() {
+    let mut stack = vec![(path.to_path_buf(), false, false)];
+    while let Some((dir, in_git, in_objects)) = stack.pop() {
+        let is_git = in_git && dir.ends_with(".git");
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -142,7 +147,9 @@ pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size 
                 meta.nlink().max(1)
             };
             size.bytes += meta.blocks() * 512 / names;
-            let by_tool = NOT_A_CHANGE.iter().any(|name| entry_name == *name)
+            let object = in_objects || (is_git && entry_name == GIT_OBJECTS);
+            let by_tool = object
+                || NOT_A_CHANGE.iter().any(|name| entry_name == *name)
                 || (entry_name == ".git" && meta.is_dir())
                 || (in_git && NOT_A_CHANGE_IN_GIT.iter().any(|name| entry_name == *name));
             if let Ok(modified) = meta.modified()
@@ -152,7 +159,7 @@ pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size 
                 size.newest = Some(modified);
             }
             if meta.is_dir() {
-                stack.push((entry.path(), in_git || entry_name == ".git"));
+                stack.push((entry.path(), in_git || entry_name == ".git", object));
             }
         }
         if !in_git && (has_git || bare == 3) {
@@ -566,6 +573,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let git = dir.join("app/.git");
         fs::create_dir_all(git.join("fsmonitor--daemon/cookies")).unwrap();
+        fs::create_dir_all(git.join("objects/1b")).unwrap();
+        fs::write(git.join("objects/1b/7f"), b"x").unwrap();
         for file in ["index", "HEAD"] {
             fs::write(git.join(file), b"x").unwrap();
         }

@@ -5,8 +5,10 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::fsutil::{self, name, subdirs};
+use crate::patch;
 use crate::rules::build_kind;
 
 /// What a folder with a `.git` entry is.
@@ -21,11 +23,32 @@ pub enum Kind {
     Bare,
 }
 
+/// Work that exists only in a checkout and that a patch can hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unsaved {
+    /// The checkout with the work.
+    pub dir: PathBuf,
+    /// The branch or the tag whose commits have no copy. `None` stands for
+    /// the files that are not committed.
+    pub name: Option<String>,
+    /// The last commit of the work, HEAD for files.
+    pub tip: String,
+    /// The commit where the patch starts. It does not go with the checkout:
+    /// the server, the clone that stays or the repository of the worktree
+    /// has it.
+    pub base: String,
+    /// One line for the window.
+    pub reason: String,
+}
+
 /// What git says about a delete of a checkout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Review {
-    /// Work that exists only here. Cransweep does not delete the checkout.
+    /// Work that exists only here and that no patch can hold. Cransweep does
+    /// not delete the checkout.
     pub blocker: Option<String>,
+    /// Work that exists only here. A delete saves it as patches first.
+    pub unsaved: Vec<Unsaved>,
     /// Files that git does not keep, that no build makes again and that the
     /// other checkout does not have.
     pub only_here: Vec<String>,
@@ -35,47 +58,68 @@ impl Review {
     fn blocked(reason: impl Into<String>) -> Self {
         Self {
             blocker: Some(reason.into()),
-            only_here: Vec::new(),
+            ..Self::default()
         }
     }
 
-    /// The files of `only_here` in one sentence.
+    /// What of `unsaved` and `only_here` the person should know before a
+    /// delete.
     pub fn note(&self) -> Option<String> {
-        const SHOWN: usize = 3;
-        if self.only_here.is_empty() {
-            return None;
+        let mut note = Vec::new();
+        if !self.unsaved.is_empty() {
+            note.push(format!(
+                "Only here: {}. The delete saves this work as patches in ~/{} first.",
+                self.reasons(),
+                patch::FOLDER
+            ));
         }
-        let shown: Vec<&str> = self
-            .only_here
-            .iter()
-            .take(SHOWN)
-            .map(String::as_str)
-            .collect();
-        let more = self.only_here.len().saturating_sub(SHOWN);
-        let more = if more > 0 {
-            format!(" and {more} more")
-        } else {
-            String::new()
-        };
-        Some(format!(
-            "Git has no copy of these ignored files: {}{more}.",
-            shown.join(", ")
-        ))
+        if !self.only_here.is_empty() {
+            note.push(format!(
+                "Git has no copy of these ignored files: {}.",
+                some(self.only_here.iter().map(String::as_str))
+            ));
+            if !self.unsaved.is_empty() {
+                note.push("The patches leave them out.".to_owned());
+            }
+        }
+        (!note.is_empty()).then(|| note.join(" "))
+    }
+
+    /// The work of `unsaved` in one line.
+    pub fn reasons(&self) -> String {
+        some(self.unsaved.iter().map(|work| work.reason.as_str()))
     }
 }
 
-/// Runs git in `dir` without writing to the repository.
+// The first of `lines` and how many more there are.
+fn some<'a>(lines: impl ExactSizeIterator<Item = &'a str>) -> String {
+    const SHOWN: usize = 3;
+    let more = lines.len().saturating_sub(SHOWN);
+    let shown = lines.take(SHOWN).collect::<Vec<_>>().join(", ");
+    if more > 0 {
+        format!("{shown} and {more} more")
+    } else {
+        shown
+    }
+}
+
+/// Git in `dir`, without the monitor daemon and without a new index after a
+/// read.
+pub fn command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
+        .arg(dir);
+    command
+}
+
+/// The output of git in `dir`, or `None` when it fails.
 pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let dir = dir.to_string_lossy();
-    let mut all = vec![
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
-        "-C",
-        &dir,
-    ];
-    all.extend(args);
-    fsutil::output("git", &all)
+    let result = command(dir).args(args).output().ok()?;
+    result
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&result.stdout).into_owned())
 }
 
 /// The kind of the checkout at `dir`. `None` for a folder that is no
@@ -134,6 +178,12 @@ pub fn review(folder: &Path, repositories: &[PathBuf], kept: Option<&Path>) -> R
             review.blocker = part.blocker.map(|reason| place(reason, ": "));
         }
         review
+            .unsaved
+            .extend(part.unsaved.into_iter().map(|work| Unsaved {
+                reason: place(work.reason, ": "),
+                ..work
+            }));
+        review
             .only_here
             .extend(part.only_here.into_iter().map(|file| place(file, "/")));
     }
@@ -169,14 +219,68 @@ pub fn review_worktree(dir: &Path, gitdir: &Path, repo: &Path) -> Review {
     if let Some(reason) = unfinished(gitdir) {
         return Review::blocked(reason);
     }
-    if git(dir, &["rev-parse", "--verify", "-q", "HEAD^{commit}"]).is_none() {
+    let Some(head) = commit(dir, "HEAD") else {
         return Review::blocked("git can't read its commit");
-    }
-    if branch(dir).is_none() && !on_a_ref(dir, "HEAD", &["refs/heads", "refs/remotes", "refs/tags"])
+    };
+    if branch(dir).is_some() || on_a_ref(dir, "HEAD", &["refs/heads", "refs/remotes", "refs/tags"])
     {
-        return Review::blocked("its commits are on no branch");
+        return review_files(dir, Some(repo), Vec::new(), &head, &head);
     }
-    review_files(dir, Some(repo))
+    let reason = "its commits are on no branch";
+    let refs = ["--branches", "--remotes", "--tags"];
+    match unsaved_commits(dir, "HEAD", &head, &refs, reason) {
+        Ok(work) => {
+            let base = work.base.clone();
+            review_files(dir, Some(repo), vec![work], &head, &base)
+        }
+        Err(blocker) => Review::blocked(blocker),
+    }
+}
+
+// The commit that `name` names.
+fn commit(dir: &Path, name: &str) -> Option<String> {
+    let text = git(
+        dir,
+        &["rev-parse", "--verify", "-q", &format!("{name}^{{commit}}")],
+    )?;
+    Some(text.trim().to_owned())
+}
+
+// The commits up to `tip` that no ref of the kinds `refs` has, as work that
+// a patch can hold. The error says why no patch can.
+fn unsaved_commits(
+    dir: &Path,
+    name: &str,
+    tip: &str,
+    refs: &[&str],
+    reason: &str,
+) -> Result<Unsaved, String> {
+    // The boundary holds the commits of `refs` where the others start. The
+    // newest one gives the smallest patch.
+    let mut args = vec!["rev-list", "--boundary", tip, "--not"];
+    args.extend(refs);
+    let listed = git(dir, &args).ok_or("git can't list its commits")?;
+    let mut args = vec!["rev-list", "--no-walk=sorted", "--max-count=1"];
+    args.extend(listed.lines().filter_map(|line| line.strip_prefix('-')));
+    let base = (args.len() > 3)
+        .then(|| git(dir, &args))
+        .flatten()
+        .map(|base| base.trim().to_owned())
+        .filter(|base| !base.is_empty())
+        // Without a common commit a patch would be the whole project.
+        .ok_or(reason)?;
+    let tree = |commit: &str| git(dir, &["rev-parse", &format!("{commit}^{{tree}}")]);
+    match (tree(tip), tree(&base)) {
+        (Some(new), Some(old)) if new != old => Ok(Unsaved {
+            dir: dir.to_path_buf(),
+            name: Some(name.to_owned()),
+            tip: tip.to_owned(),
+            base,
+            reason: reason.to_owned(),
+        }),
+        (Some(_), Some(_)) => Err(format!("{reason} and change no file")),
+        _ => Err("git can't read its commit".to_owned()),
+    }
 }
 
 /// What a delete of the clone at `dir` would lose. `kept` is another clone
@@ -226,7 +330,9 @@ pub fn review_clone(dir: &Path, kept: Option<&Path>) -> Review {
     ) else {
         return Review::blocked("git can't list its branches");
     };
-    let head = git(dir, &["rev-parse", "HEAD"]).unwrap_or_default();
+    let Some(head) = commit(dir, "HEAD") else {
+        return Review::blocked("git can't read its commit");
+    };
     let tips = refs
         .lines()
         .filter_map(|line| {
@@ -236,21 +342,45 @@ pub fn review_clone(dir: &Path, kept: Option<&Path>) -> Review {
             Some((if peeled.is_empty() { object } else { peeled }, name))
         })
         .filter(|(_, name)| !name.starts_with("refs/remotes/"))
-        .chain(std::iter::once((head.trim(), "HEAD")));
-    for (commit, name) in tips {
-        let saved = !unsaved.contains(commit)
-            || kept.is_some_and(|kept| {
-                on_a_ref(kept, commit, &["refs/heads", "refs/remotes", "refs/tags"])
-            });
-        if !saved {
-            let name = name
-                .trim_start_matches("refs/heads/")
-                .trim_start_matches("refs/tags/");
-            return Review::blocked(format!("{name} has commits that are not pushed"));
+        .chain(std::iter::once((head.as_str(), "HEAD")));
+    let mut seen = HashSet::new();
+    let lost: Vec<(&str, &str)> = tips
+        .filter(|(commit, _)| {
+            unsaved.contains(commit)
+                && seen.insert(*commit)
+                && !kept.is_some_and(|kept| {
+                    on_a_ref(kept, commit, &["refs/heads", "refs/remotes", "refs/tags"])
+                })
+        })
+        .collect();
+    if lost.len() > MOST_TIPS {
+        return Review::blocked(format!(
+            "{} branches and tags have commits that are not pushed",
+            lost.len()
+        ));
+    }
+    let mut work = Vec::new();
+    for (tip, name) in lost {
+        let name = name
+            .trim_start_matches("refs/heads/")
+            .trim_start_matches("refs/tags/");
+        let reason = format!("{name} has commits that are not pushed");
+        match unsaved_commits(dir, name, tip, &["--remotes"], &reason) {
+            Ok(commits) => work.push(commits),
+            Err(blocker) => return Review::blocked(blocker),
         }
     }
-    review_files(dir, kept)
+    let base = work
+        .iter()
+        .find(|commits| commits.tip == head)
+        .map_or(&head, |commits| &commits.base)
+        .clone();
+    review_files(dir, kept, work, &head, &base)
 }
+
+// A clone with more branches and tags without a copy stays: nobody reads so
+// many patches.
+const MOST_TIPS: usize = 50;
 
 /// The full name of the branch that is checked out at `dir`.
 pub fn branch(dir: &Path) -> Option<String> {
@@ -363,50 +493,94 @@ fn on_a_ref(dir: &Path, commit: &str, refs: &[&str]) -> bool {
     git(dir, &args).is_some_and(|found| !found.trim().is_empty())
 }
 
-// The files of `dir` that no commit has: changed and new ones block a
-// delete, ignored ones are listed unless a build makes them again or `other`
-// has the same file.
-fn review_files(dir: &Path, other: Option<&Path>) -> Review {
-    let Some(status) = git(
-        dir,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=normal",
-            "--ignored=traditional",
-            "--ignore-submodules=none",
-        ],
-    ) else {
+/// What `git status` tells about the files of a checkout.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    /// The two letters of each changed or new file: its state in the index
+    /// and in the folder.
+    pub changed: Vec<String>,
+    /// The ignored files.
+    pub ignored: Vec<String>,
+}
+
+impl Status {
+    pub const ARGS: &[&str] = &[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=normal",
+        "--ignored=traditional",
+        "--ignore-submodules=none",
+    ];
+
+    /// Reads the output of git with `ARGS`.
+    pub fn read(text: &str) -> Self {
+        let mut status = Self::default();
+        let mut entries = text.split('\0').filter(|entry| !entry.is_empty());
+        while let Some(entry) = entries.next() {
+            if let Some(path) = entry.strip_prefix("!! ") {
+                status.ignored.push(path.to_owned());
+                continue;
+            }
+            status.changed.push(entry.chars().take(2).collect());
+            // A rename or a copy names the old path in an entry of its own.
+            if entry.starts_with(['R', 'C']) {
+                entries.next();
+            }
+        }
+        status
+    }
+
+    // A merge or a stash left two versions of a file.
+    fn conflict(&self) -> bool {
+        self.changed
+            .iter()
+            .any(|letters| letters.contains('U') || letters == "AA" || letters == "DD")
+    }
+}
+
+// The files of `dir` that no commit has: changed and new ones join the
+// `unsaved` work, ignored ones are listed unless a build makes them again or
+// `other` has the same file. A patch of the files starts at `base`.
+fn review_files(
+    dir: &Path,
+    other: Option<&Path>,
+    mut unsaved: Vec<Unsaved>,
+    head: &str,
+    base: &str,
+) -> Review {
+    let Some(status) = git(dir, Status::ARGS) else {
         return Review::blocked("git status failed");
     };
-    let mut changed = 0;
-    let mut only_here = Vec::new();
-    let mut entries = status.split('\0').filter(|entry| !entry.is_empty());
-    while let Some(entry) = entries.next() {
-        if let Some(path) = entry.strip_prefix("!! ") {
-            only_here.push(path.to_owned());
-            continue;
-        }
-        changed += 1;
-        // A rename or a copy names the old path in an entry of its own.
-        if entry.starts_with(['R', 'C']) {
-            entries.next();
-        }
-    }
-    if changed > 0 {
-        return Review::blocked(match changed {
+    let status = Status::read(&status);
+    if !status.changed.is_empty() {
+        let reason = match status.changed.len() {
             1 => "1 file is not committed".to_owned(),
             count => format!("{count} files are not committed"),
+        };
+        if status.conflict() {
+            return Review::blocked("a file has a merge conflict");
+        }
+        if let Some(obstacle) = patch::obstacle(dir) {
+            return Review::blocked(format!("{reason} and {obstacle}"));
+        }
+        unsaved.push(Unsaved {
+            dir: dir.to_path_buf(),
+            name: None,
+            tip: head.to_owned(),
+            base: base.to_owned(),
+            reason,
         });
     }
     let Some(hidden) = hidden_files(dir) else {
         return Review::blocked("git can't list its files");
     };
+    let mut only_here = status.ignored;
     only_here.extend(hidden);
     only_here.retain(|path| !comes_back(dir, path) && !same_file(dir, other, path));
     Review {
         blocker: None,
+        unsaved,
         only_here,
     }
 }
@@ -547,6 +721,12 @@ pub mod tests {
         assert!(result.status.success(), "git {args:?}: {result:?}");
     }
 
+    /// The work of `review`, which a patch can hold.
+    fn savable(review: &Review) -> String {
+        assert_eq!(review.blocker, None);
+        review.reasons()
+    }
+
     pub fn commit(dir: &Path, message: &str) {
         run(dir, &["add", "-A"]);
         run(dir, &["commit", "-q", "--allow-empty", "-m", message]);
@@ -572,22 +752,53 @@ pub mod tests {
     }
 
     #[test]
-    fn work_that_is_only_here_blocks() {
+    fn work_that_is_only_here_is_named() {
         let fixture = Fixture::new("dirty");
         let dir = fixture.worktree("dirty");
         fs::write(dir.join("new.rs"), b"new").unwrap();
-        let review = fixture.review(&dir);
-        assert_eq!(review.blocker.as_deref(), Some("1 file is not committed"));
+        assert_eq!(savable(&fixture.review(&dir)), "1 file is not committed");
         commit(&dir, "saved");
         assert_eq!(fixture.review(&dir).blocker, None);
         run(&dir, &["checkout", "-q", "--detach"]);
         assert_eq!(fixture.review(&dir).blocker, None);
         commit(&dir, "on no branch");
-        let review = fixture.review(&dir);
+        // A patch of no change would lose the commit without a word.
         assert_eq!(
-            review.blocker.as_deref(),
-            Some("its commits are on no branch")
+            fixture.review(&dir).blocker.as_deref(),
+            Some("its commits are on no branch and change no file")
         );
+        fs::write(dir.join("more.rs"), b"more").unwrap();
+        commit(&dir, "on no branch");
+        assert_eq!(
+            savable(&fixture.review(&dir)),
+            "its commits are on no branch"
+        );
+    }
+
+    #[test]
+    fn files_that_no_patch_can_hold_block() {
+        let fixture = Fixture::new("obstacle");
+        let dir = fixture.worktree("obstacle");
+        let blocker = || fixture.review(&dir).blocker.unwrap_or_default();
+        let data = fs::File::create(dir.join("data.bin")).unwrap();
+        data.set_len(60_000_000).unwrap();
+        assert!(blocker().contains("too large for a patch"), "{}", blocker());
+        fs::remove_file(dir.join("data.bin")).unwrap();
+        fs::write(dir.join(".gitattributes"), b"*.psd filter=lfs\n").unwrap();
+        assert_eq!(blocker(), "");
+        fs::write(dir.join("art.psd"), b"art").unwrap();
+        assert!(blocker().contains("a git filter"), "{}", blocker());
+        fs::remove_file(dir.join("art.psd")).unwrap();
+        fs::remove_file(dir.join(".gitattributes")).unwrap();
+        // A stash that does not apply leaves two versions and no mark of a
+        // merge.
+        fs::write(dir.join("Cargo.toml"), b"[package]\n# a\n").unwrap();
+        run(&dir, &["stash", "-q"]);
+        fs::write(dir.join("Cargo.toml"), b"[package]\n# b\n").unwrap();
+        commit(&dir, "b");
+        assert_eq!(fixture.review(&dir), Review::default());
+        let _ = git(&dir, &["stash", "pop", "-q"]);
+        assert_eq!(blocker(), "a file has a merge conflict");
     }
 
     #[test]
@@ -645,31 +856,32 @@ pub mod tests {
         );
         assert_eq!(review_clone(&copy, None), Review::default());
         run(&copy, &["checkout", "-q", "-b", "idea"]);
+        fs::write(copy.join("idea.rs"), b"idea").unwrap();
         commit(&copy, "idea");
         run(&copy, &["checkout", "-q", "main"]);
         assert_eq!(
-            review_clone(&copy, Some(&fixture.repo)).blocker.as_deref(),
-            Some("idea has commits that are not pushed")
+            savable(&review_clone(&copy, Some(&fixture.repo))),
+            "idea has commits that are not pushed"
         );
         run(
             &fixture.repo,
             &["fetch", "-q", copy.to_str().unwrap(), "idea:idea"],
         );
-        assert_eq!(review_clone(&copy, Some(&fixture.repo)).blocker, None);
+        assert_eq!(review_clone(&copy, Some(&fixture.repo)), Review::default());
         fs::write(copy.join("Cargo.toml"), b"[package]\n# x\n").unwrap();
         run(&copy, &["stash", "-q"]);
         assert_eq!(
             review_clone(&copy, Some(&fixture.repo)).blocker.as_deref(),
             Some("it holds 1 stash")
         );
-        assert!(
-            review_clone(&fixture.repo, None).blocker.is_some(),
-            "idea is only in this clone now"
+        assert_eq!(
+            savable(&review_clone(&fixture.repo, None)),
+            "idea has commits that are not pushed"
         );
     }
 
     #[test]
-    fn a_task_folder_names_the_checkout_that_blocks() {
+    fn a_task_folder_names_the_checkout_with_work() {
         let fixture = Fixture::new("task");
         let task = fixture.root.join("code/task");
         fs::create_dir_all(&task).unwrap();
@@ -681,8 +893,8 @@ pub mod tests {
         assert_eq!(review_now(&task, None), Review::default());
         fs::write(dir.join("new.rs"), b"new").unwrap();
         assert_eq!(
-            review_now(&task, None).blocker.as_deref(),
-            Some("app: 1 file is not committed")
+            savable(&review_now(&task, None)),
+            "app: 1 file is not committed"
         );
     }
 
@@ -703,11 +915,11 @@ pub mod tests {
             &fixture.repo,
             &["worktree", "add", "-q", "-b", "n", nested.to_str().unwrap()],
         );
-        assert_eq!(review_now(&task, None).blocker, None);
+        assert_eq!(savable(&review_now(&task, None)), "");
         fs::write(nested.join("new.rs"), b"new").unwrap();
         assert_eq!(
-            review_now(&task, None).blocker.as_deref(),
-            Some("a/b/c/d/e/local.txt/nested: 1 file is not committed")
+            savable(&review_now(&task, None)),
+            "a/b/c/d/e/local.txt/nested: 1 file is not committed"
         );
     }
 
@@ -741,11 +953,8 @@ pub mod tests {
         assert_eq!(review_now(&outer, None), Review::default());
         fs::write(inner.join("new.rs"), b"new").unwrap();
         for folder in [outer.clone(), outer.join("target")] {
-            let blocker = review_now(&folder, None).blocker.unwrap();
-            assert!(
-                blocker.ends_with("inner: 1 file is not committed"),
-                "{blocker}"
-            );
+            let work = savable(&review_now(&folder, None));
+            assert!(work.ends_with("inner: 1 file is not committed"), "{work}");
         }
     }
 
@@ -772,22 +981,23 @@ pub mod tests {
     }
 
     #[test]
-    fn a_commit_that_only_a_tag_holds_blocks() {
+    fn a_commit_that_only_a_tag_holds_is_work() {
         let fixture = Fixture::new("tagged");
         run(&fixture.repo, &["checkout", "-q", "--detach"]);
+        fs::write(fixture.repo.join("tagged.rs"), b"tagged").unwrap();
         commit(&fixture.repo, "tagged");
         run(&fixture.repo, &["tag", "-a", "-m", "x", "keep"]);
         run(&fixture.repo, &["checkout", "-q", "main"]);
         assert_eq!(
-            review_clone(&fixture.repo, None).blocker.as_deref(),
-            Some("keep has commits that are not pushed")
+            savable(&review_clone(&fixture.repo, None)),
+            "keep has commits that are not pushed"
         );
         run(
             &fixture.repo,
             &["push", "-q", "origin", "keep^{}:refs/heads/kept"],
         );
         run(&fixture.repo, &["fetch", "-q", "origin"]);
-        assert_eq!(review_clone(&fixture.repo, None).blocker, None);
+        assert_eq!(review_clone(&fixture.repo, None), Review::default());
     }
 
     #[test]
