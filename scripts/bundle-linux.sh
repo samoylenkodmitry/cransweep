@@ -29,6 +29,9 @@ for size in 48 128 256 512; do
   "$magick" assets/icon.png -resize "${size}x${size}" -strip "$icons/$id.png"
 done
 mkdir -p "$root/share/applications"
+# The desktop often starts without ~/.local/bin in PATH. An entry whose program is not in PATH does
+# not show in the menu.
+start='sh -c "PATH=\\$HOME/.local/bin:\\$PATH; exec cransweep"'
 # Cranpose gives a window on X11 the name of the program as its class
 cat > "$root/share/applications/$id.desktop" <<DESKTOP
 [Desktop Entry]
@@ -36,10 +39,10 @@ Type=Application
 Name=Cransweep
 GenericName=Disk Cleaner
 Comment=Finds the disk trash that comes back and deletes it on request
-Exec=cransweep
+Exec=$start
 Icon=$id
 Terminal=false
-Categories=System;Utility;
+Categories=System;FileTools;
 Keywords=disk;clean;cache;build;trash;space;
 StartupWMClass=cransweep
 DESKTOP

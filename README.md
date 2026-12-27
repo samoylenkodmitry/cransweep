@@ -131,6 +131,8 @@ The [releases](https://github.com/samoylenkodmitry/cransweep/releases) hold a fi
 mkdir -p ~/.local && tar -xzf cransweep-<version>-linux-x86_64.tar.gz --strip-components=1 -C ~/.local
 ```
 
+The menu entry looks for the program in `~/.local/bin` first. A terminal finds `cransweep` when that folder is in `PATH`.
+
 `cransweep-<version>.dmg` is for Apple Silicon and macOS 14 or later. Open the disk image and drag Cransweep to Applications. A release without a Developer ID signature says so in its notes. macOS refuses such an app until you run once:
 
 ```sh
@@ -173,7 +175,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The Release workflow builds the disk image on a GitHub Mac runner and the Linux archive in a Debian 12 container on a GitHub Linux runner. It publishes both in one GitHub release. A tag that differs from the version in `Cargo.toml` fails the run. A manual run of the workflow builds both the same way, signs and notarizes the disk image and publishes nothing.
+The Release workflow builds the disk image on a GitHub Mac runner and the Linux archive in a Debian 12 container on a GitHub Linux runner. It publishes both in one GitHub release. `scripts/check-entry.sh` starts the menu entry of the archive in a made-up home folder. A tag that differs from the version in `Cargo.toml` fails the run. A manual run of the workflow builds both the same way, signs and notarizes the disk image and publishes nothing.
 
 The workflow signs, notarizes and staples the app when the repository has these secrets: `CRANSWEEP_MACOS_DEVID_P12_BASE64`, `CRANSWEEP_MACOS_DEVID_P12_PASSWORD`, `CRANSWEEP_ASC_API_KEY_P8_BASE64`, `CRANSWEEP_ASC_API_KEY_ID` and `CRANSWEEP_ASC_API_ISSUER_ID`. Without them the app gets an ad-hoc signature.
 
