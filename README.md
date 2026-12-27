@@ -44,7 +44,7 @@ The branch of a deleted worktree stays in its repository. Git ignores some files
 
 Copies of projects and series of folders can hold files without another copy. Cransweep shows them so that you can pick. It never ticks them itself. It has no rule for the chats of agents in `~/.claude/projects`, `~/.codex/sessions` and `~/.gemini`. Of an Antigravity task only the scratch folder has a row. The chat, the plans and the pictures beside it stay.
 
-`git status` writes the index of a checkout again. With `core.fsmonitor` it also starts a daemon that keeps the checkout open for weeks. Neither puts a checkout in use.
+`git status` writes the index of a checkout again. With `core.fsmonitor` it also starts a daemon that keeps the checkout open for weeks. The `gitstatusd` of a shell prompt keeps checkouts open too. None of these puts a checkout in use.
 
 Scans and deletes wait in one queue and run one after another. A card whose delete waits says so. A bar at the bottom of the window shows the step that runs: the check that the items are still free, the delete with the item, the bytes freed and the files removed, then the scan of what is left. A delete goes on past an entry that it can't remove. It gives a folder of the item write permission and unlocks a locked file when the system refuses the first try. After the delete, the card lists the items that stayed in use and the entries that failed.
 

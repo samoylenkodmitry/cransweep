@@ -54,7 +54,6 @@ const MONITOR_FOLDER: &str = "fsmonitor--daemon";
 /// `core.fsmonitor` is set. The daemon runs for weeks and ends when its
 /// checkout goes.
 const MONITOR_SOCKET: &str = "fsmonitor--daemon.ipc";
-const MONITOR_COMMAND: &str = "fsmonitor--daemon run";
 
 /// What one walk of a folder finds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -311,12 +310,11 @@ pub fn output(program: &str, args: &[&str]) -> Option<String> {
 /// its files. An app can hold a file open for days. `lsof` fails for the
 /// processes of other users and still tells the rest. The programs that
 /// Cransweep runs are left out: its other rules ask git about the same
-/// folders at this moment. So are the monitor daemons of git, which keep
-/// each checkout open that somebody ever asked for its status.
+/// folders at this moment. So are the programs that watch checkouts.
 pub fn open_files(processes: &[Process]) -> String {
     let monitors: &HashSet<String> = &processes
         .iter()
-        .filter(|process| process.command.contains(MONITOR_COMMAND))
+        .filter(|process| process.watches_git())
         .map(|process| format!("p{}", process.pid))
         .collect();
     Command::new("lsof")
@@ -366,6 +364,14 @@ pub struct Process {
 }
 
 impl Process {
+    /// Whether the process only tells the status of checkouts. It keeps open
+    /// each checkout that somebody ever asked for: the monitor daemon of git
+    /// and `gitstatusd`, which serves the prompt of a shell. A shell that is
+    /// in a checkout counts itself, by its working folder.
+    pub fn watches_git(&self) -> bool {
+        self.command.contains("fsmonitor--daemon run") || self.program().starts_with("gitstatusd")
+    }
+
     /// The name of the program that runs.
     pub fn program(&self) -> &str {
         let program = self.command.split(' ').next().unwrap_or_default();
@@ -581,6 +587,28 @@ mod tests {
         fs::write(git.join("logs/HEAD"), b"x").unwrap();
         assert!(measure(&dir).newest > Some(old));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn programs_that_only_watch_git_are_known() {
+        let watches = |command: &str| {
+            let command = command.to_owned();
+            Process {
+                pid: 1,
+                started: SystemTime::now(),
+                command,
+                folder: None,
+            }
+            .watches_git()
+        };
+        assert!(watches(
+            "/opt/git/libexec/git-core/git fsmonitor--daemon run --detach --ipc-threads=8"
+        ));
+        assert!(watches(
+            "/Users/me/.cache/gitstatus/gitstatusd-darwin-arm64 -G v1.5.4 -s 1"
+        ));
+        assert!(!watches("git -C /Users/me/app rebase main"));
+        assert!(!watches("vim gitstatusd.c"));
     }
 
     #[test]

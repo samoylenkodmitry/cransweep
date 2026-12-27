@@ -107,7 +107,8 @@ impl Env {
             .map(|process| format!("{} uses it", process.program()))
     }
 
-    // The program that has a file in `dir` open.
+    // The program that has something in `dir` open. The folder `dir` itself
+    // does not count: Antigravity watches the folders of all its old tasks.
     fn holds_open(&self, dir: &Path) -> Option<String> {
         if self.open_files().is_empty() {
             return Some("the list of open files is not known".to_owned());
@@ -1167,7 +1168,7 @@ fn old_temp_entries(
             }
         }
     }
-    for ((stem, _), members) in families {
+    for ((stem, length), members) in families {
         let bytes: u64 = members.iter().map(|(_, bytes)| bytes).sum();
         if members.len() < FAMILY || bytes < LARGE_TEMP {
             single.extend(members);
@@ -1178,7 +1179,8 @@ fn old_temp_entries(
         found.push(
             Item::new(
                 rule,
-                &root.join(stem).to_string_lossy(),
+                // Names with endings of another length are a family of their own.
+                &root.join(format!("{stem}{length}")).to_string_lossy(),
                 label,
                 Action::Remove(paths),
             )
@@ -2930,10 +2932,13 @@ mod tests {
         }
         fs::write(root.join("notes.md"), b"x").unwrap();
         // Browser profiles of a test run, each with a random ending.
+        // Another program gave its profiles longer endings.
         for number in 0..FAMILY {
-            let profile = root.join(format!("relaunch-LM{number}JTS"));
-            fs::create_dir_all(&profile).unwrap();
-            fs::write(profile.join("Cache"), vec![1; 6_000_000]).unwrap();
+            for ending in ["JTS", "JTSab"] {
+                let profile = root.join(format!("relaunch-LM{number}{ending}"));
+                fs::create_dir_all(&profile).unwrap();
+                fs::write(profile.join("Cache"), vec![1; 6_000_000]).unwrap();
+            }
         }
         let mut env = env(&fixture.root, vec![process("zsh", None)]);
         let open = format!("p7\ncEditor\nn{}/open/film\n", root.display());
@@ -2941,7 +2946,9 @@ mod tests {
         assert!(shared_scratch(&env, &root).is_empty());
         env.now = SystemTime::now() + Duration::from_secs(48 * 3_600);
         let items = shared_scratch(&env, &root);
-        assert_eq!(items.len(), 4, "{items:#?}");
+        assert_eq!(items.len(), 5, "{items:#?}");
+        let ids: HashSet<&String> = items.iter().map(|item| &item.id).collect();
+        assert_eq!(ids.len(), items.len(), "{ids:?}");
         assert!(
             items
                 .iter()
@@ -2965,7 +2972,7 @@ mod tests {
             .cloned()
             .collect();
         let outcome = nuke::nuke(&free, &mut |_| {});
-        assert_eq!((outcome.deleted, outcome.errors), (3, Vec::new()));
+        assert_eq!((outcome.deleted, outcome.errors), (4, Vec::new()));
         let (folders, files) = fsutil::entries(&root);
         let mut left: Vec<String> = folders.iter().map(|folder| name(folder)).collect();
         left.sort();
@@ -2987,9 +2994,9 @@ mod tests {
         }
         fs::create_dir_all(brain.join("no-scratch/.system_generated")).unwrap();
         let mut env = env(&fixture.root, vec![process("zsh", None)]);
-        // Antigravity keeps the chats of old tasks open.
+        // Antigravity keeps the chats of old tasks open and watches their folders.
         let open = format!(
-            "p7\ncagy\nn{0}/0a1b2c3d-1111/.system_generated/log\nn{0}/4e5f6a7b-2222/scratch/log\n",
+            "p7\ncagy\nn{0}/0a1b2c3d-1111/.system_generated/log\nn{0}/0a1b2c3d-1111/scratch\nn{0}/4e5f6a7b-2222/scratch/log\n",
             brain.display()
         );
         env.open_files = OnceLock::from(open);
