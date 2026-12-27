@@ -15,6 +15,7 @@ use crate::fsutil::{self, Disk};
 use crate::history::History;
 use crate::model::{Action, Item};
 use crate::nuke::{self, Progress};
+use crate::patch;
 use crate::rules::{self, Env, Rule};
 
 /// What one rule found in the last scan.
@@ -55,6 +56,8 @@ pub struct Done {
     pub stayed: Vec<String>,
     /// The items that are not gone in full, each with its first error.
     pub errors: Vec<String>,
+    /// The patches with the work of the deleted checkouts.
+    pub saved: Vec<PathBuf>,
 }
 
 impl Done {
@@ -70,6 +73,11 @@ impl Done {
             self.asked,
             fsutil::bytes(self.freed)
         );
+        match self.saved.len() {
+            0 => {}
+            1 => line.push_str(&format!(" 1 patch saved in ~/{}.", patch::FOLDER)),
+            count => line.push_str(&format!(" {count} patches saved in ~/{}.", patch::FOLDER)),
+        }
         if !self.stayed.is_empty() {
             line.push_str(&format!(" {} stayed.", self.stayed.len()));
         }
@@ -193,8 +201,15 @@ enum Job {
     Scan,
     Nuke {
         rule: &'static Rule,
-        ids: Vec<String>,
+        asked: Vec<Asked>,
     },
+}
+
+/// An item that the person asked to delete, as the window showed it.
+struct Asked {
+    id: String,
+    /// The window said that the item holds work without a copy.
+    saves: bool,
 }
 
 #[derive(Default)]
@@ -287,24 +302,30 @@ impl Store {
         let Some(rule) = self.rules.iter().find(|rule| rule.id == rule_id) else {
             return;
         };
-        let ids: Vec<String> = self
+        let asked: Vec<Asked> = self
             .state
             .value()
             .chosen(rule.id)
             .into_iter()
-            .map(|item| item.id.clone())
+            .map(|item| Asked {
+                id: item.id.clone(),
+                saves: item.saves,
+            })
             .collect();
-        if ids.is_empty() {
+        if asked.is_empty() {
             return;
         }
         let mut queue = self.lock();
         let queued = queue.jobs.iter_mut().find_map(|job| match job {
-            Job::Nuke { rule: queued, ids } if queued.id == rule.id => Some(ids),
+            Job::Nuke {
+                rule: queued,
+                asked,
+            } if queued.id == rule.id => Some(asked),
             _ => None,
         });
         match queued {
-            Some(queued) => *queued = ids,
-            None => queue.jobs.push_back(Job::Nuke { rule, ids }),
+            Some(queued) => *queued = asked,
+            None => queue.jobs.push_back(Job::Nuke { rule, asked }),
         }
         self.state.update(|state| {
             let mut next = state.clone();
@@ -347,7 +368,7 @@ impl Store {
             };
             match job {
                 Job::Scan => self.run_scan(),
-                Job::Nuke { rule, ids } => self.run_nuke(rule, &ids),
+                Job::Nuke { rule, asked } => self.run_nuke(rule, &asked),
             }
         }
     }
@@ -409,38 +430,20 @@ impl Store {
         });
     }
 
-    fn run_nuke(&self, rule: &'static Rule, ids: &[String]) {
+    fn run_nuke(&self, rule: &'static Rule, asked: &[Asked]) {
         let mut progress = Progress {
-            items: ids.len(),
+            items: asked.len(),
             ..Progress::default()
         };
         self.set_running(rule.id, Step::Checking, &progress);
         let fresh = scan_rule(rule, &Env::read());
-        let mut stayed = Vec::new();
-        for id in ids {
-            match fresh.iter().find(|item| &item.id == id) {
-                Some(Item {
-                    label,
-                    busy: Some(busy),
-                    ..
-                }) => stayed.push(format!("{label}: {busy}")),
-                Some(_) => {}
-                None => stayed.push(format!(
-                    "{}: went away",
-                    id.split_once(':').map_or(id.as_str(), |(_, path)| path)
-                )),
-            }
-        }
-        let items: Vec<Item> = fresh
-            .into_iter()
-            .filter(|item| item.busy.is_none() && ids.contains(&item.id))
-            .collect();
+        let (items, stayed) = still_free(asked, fresh);
         progress.items = items.len();
         progress.total = items.iter().map(|item| item.bytes).sum();
         self.set_running(rule.id, Step::Deleting, &progress);
         let before = fsutil::disk().free;
         let mut posted = Instant::now();
-        let outcome = nuke::nuke(&items, &mut |now| {
+        let outcome = nuke::nuke(&items, &patch::folder(), &mut |now| {
             if posted.elapsed() >= PROGRESS_EVERY {
                 posted = Instant::now();
                 self.set_running(rule.id, Step::Deleting, now);
@@ -453,18 +456,20 @@ impl Store {
         let after = fsutil::disk().free;
         let left: u64 = rescanned.iter().map(|item| item.bytes).sum();
         let done = Done {
-            asked: ids.len(),
+            asked: asked.len(),
             deleted: outcome.deleted,
             freed: outcome.freed,
             stayed,
             errors: outcome.errors,
+            saved: outcome.saved,
         };
         log::info!(
-            "cransweep: {} The disk shows {} more free space. Stayed: {:?}. Failed: {:?}",
+            "cransweep: {} The disk shows {} more free space. Stayed: {:?}. Failed: {:?}. Saved: {:?}",
             done.summary(rule.title),
             fsutil::bytes(after.saturating_sub(before)),
             done.stayed,
-            done.errors
+            done.errors,
+            done.saved
         );
         self.state.update(|state| {
             let mut next = state.clone();
@@ -498,6 +503,31 @@ impl Default for Store {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// The items of `fresh` that the person asked to delete and that are still as
+// the window showed them, then a line for each one that stays.
+fn still_free(asked: &[Asked], mut fresh: Vec<Item>) -> (Vec<Item>, Vec<String>) {
+    let mut stayed = Vec::new();
+    for Asked { id, saves } in asked {
+        match fresh.iter_mut().find(|item| &item.id == id) {
+            Some(item) => {
+                if item.saves && !saves {
+                    item.busy
+                        .get_or_insert_with(|| "it has new work without a copy".to_owned());
+                }
+                if let Some(busy) = &item.busy {
+                    stayed.push(format!("{}: {busy}", item.label));
+                }
+            }
+            None => stayed.push(format!(
+                "{}: went away",
+                id.split_once(':').map_or(id.as_str(), |(_, path)| path)
+            )),
+        }
+    }
+    fresh.retain(|item| item.busy.is_none() && asked.iter().any(|asked| asked.id == item.id));
+    (fresh, stayed)
 }
 
 /// Finds and measures the items of `rule`, the largest first.
@@ -538,7 +568,19 @@ pub(crate) fn check(rule: &Rule, env: &Env, mut item: Item) -> Item {
         _ => None,
     };
     for path in item.paths.clone() {
-        let review = checkout::review(&path, &size.repositories, kept.as_deref());
+        let mut review = checkout::review(&path, &size.repositories, kept.as_deref());
+        let saves = matches!(
+            item.action,
+            Action::RemoveWorktree { .. } | Action::RemoveClone { .. }
+        );
+        if review.blocker.is_none() && !review.unsaved.is_empty() && !saves {
+            review.blocker = Some(review.reasons());
+        }
+        if review.blocker.is_some() {
+            // The item stays, so no patch gets written.
+            review.unsaved.clear();
+        }
+        item.saves |= !review.unsaved.is_empty();
         if let Some(files) = review.note() {
             item.note = Some(match item.note.take() {
                 Some(note) => format!("{note} {files}"),
@@ -620,6 +662,38 @@ mod tests {
         state.ticks.insert(optional.id.clone(), false);
         assert_eq!(state.chosen_bytes("worktrees"), 3);
         assert!(!state.ticked(&optional.busy(Some("busy".into()))));
+    }
+
+    #[test]
+    fn work_that_came_after_the_question_keeps_the_item() {
+        let mut fresh = vec![
+            item("worktrees", "/a/told", 5),
+            item("worktrees", "/a/new", 5),
+            item("worktrees", "/a/clean", 5),
+            item("worktrees", "/a/other", 5),
+        ];
+        fresh[0].saves = true;
+        fresh[1].saves = true;
+        let asked = [
+            ("told", true),
+            ("new", false),
+            ("clean", false),
+            ("gone", false),
+        ]
+        .map(|(name, saves)| Asked {
+            id: format!("worktrees:/a/{name}"),
+            saves,
+        });
+        let (free, stayed) = still_free(&asked, fresh);
+        let free: Vec<&str> = free.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(free, ["/a/told", "/a/clean"]);
+        assert_eq!(
+            stayed,
+            [
+                "/a/new: it has new work without a copy",
+                "/a/gone: went away"
+            ]
+        );
     }
 
     #[test]

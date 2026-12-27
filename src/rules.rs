@@ -12,6 +12,7 @@ use crate::fsutil::{self, Process, Size, name, output, subdirs, tilde};
 use crate::icons;
 use crate::model::{Action, Category, Item};
 use crate::nuke;
+use crate::patch;
 use crate::repeats::{self, ProjectCopy, Series};
 
 /// What the rules read once per scan.
@@ -239,8 +240,9 @@ pub const RULES: &[Rule] = &[
         title: "Codex worktrees",
         category: Category::Agents,
         icon: icons::AGENT,
-        about: "Worktrees that Codex made for its tasks. A worktree stays when it changed in \
-                the last 8 hours, or when it has uncommitted files or commits on no branch.",
+        about: "Worktrees that Codex made for its tasks. A worktree stays for 8 hours after \
+                its last change. One with uncommitted files or commits on no branch has no \
+                tick. Its delete saves that work as patches first.",
         fresh_for: Some(Duration::from_secs(8 * 3_600)),
         min_bytes: 0,
         asks_git: true,
@@ -252,9 +254,9 @@ pub const RULES: &[Rule] = &[
         category: Category::Checkouts,
         icon: icons::BRANCH,
         about: "Extra checkouts that git worktree made. A branch stays in its repository when \
-                its worktree goes. Merged ones have a tick. A worktree stays when it has \
-                uncommitted files or commits on no branch, or when it changed in the last \
-                8 hours.",
+                its worktree goes. Merged ones have a tick. A worktree stays for 8 hours \
+                after its last change. One with uncommitted files or commits on no branch has \
+                no tick. Its delete saves that work as patches first.",
         fresh_for: Some(Duration::from_secs(8 * 3_600)),
         min_bytes: 0,
         asks_git: true,
@@ -265,10 +267,11 @@ pub const RULES: &[Rule] = &[
         title: "Duplicate clones",
         category: Category::Checkouts,
         icon: icons::COPY,
-        about: "Second clones of a repository that has another clone on this Mac. One stays \
-                when it has uncommitted files, stashes or commits that the server did not \
-                have at the last fetch, or when it changed in the last 8 hours. None has a \
-                tick, so pick the ones you no longer need.",
+        about: "Second clones of a repository that has another clone on this Mac. A clone \
+                stays while it holds a stash and for 8 hours after its last change. None has \
+                a tick, so pick the ones you no longer need. The delete of a clone first \
+                saves uncommitted files and commits that the server did not have at the last \
+                fetch as patches.",
         fresh_for: Some(Duration::from_secs(8 * 3_600)),
         min_bytes: 0,
         asks_git: true,
@@ -309,8 +312,9 @@ pub const RULES: &[Rule] = &[
         icon: icons::AGENT,
         about: "Temporary files that Claude Code sessions leave in /private/tmp and the \
                 scratch folders of Antigravity tasks. A folder stays for a day after its last \
-                change. It also stays while a checkout in it has work that is not saved. \
-                macOS never cleans the folders of Antigravity, so they have no tick.",
+                change. One with a checkout whose work has no copy has no tick. Its delete \
+                saves that work as patches first. macOS never cleans the folders of \
+                Antigravity, so they have no tick.",
         fresh_for: Some(Duration::from_secs(24 * 3_600)),
         min_bytes: MB,
         asks_git: true,
@@ -323,7 +327,8 @@ pub const RULES: &[Rule] = &[
         icon: icons::ARCHIVE,
         about: "Files that apps, tests and scripts left in the temporary folders of macOS. \
                 macOS deletes them itself three days after their last use. What changed in \
-                the last day stays, also a checkout with work that is not saved.",
+                the last day stays. A checkout whose work has no copy has no tick. Its delete \
+                saves that work as patches first.",
         fresh_for: Some(Duration::from_secs(24 * 3_600)),
         min_bytes: MB,
         asks_git: true,
@@ -528,6 +533,7 @@ const SKIP_AT_HOME: &[&str] = &[
     "ci-cache",
     "actions-runner",
     "go",
+    patch::FOLDER,
 ];
 const HIDDEN_ALLOWED: &[&str] = &[".codex", ".gemini", ".claude", ".worktrees"];
 const AGENT_FOLDERS: &[&str] = &[".codex", ".gemini", ".claude"];
@@ -2549,7 +2555,12 @@ mod tests {
         assert_eq!(used["used"], "tail");
         items.retain(|item| item.label == "own");
         let own = crate::store::check(&rule, &env, items.remove(0));
-        assert_eq!(own.busy.as_deref(), Some("app: 1 file is not committed"));
+        assert_eq!((&own.busy, own.optional, own.saves), (&None, true, true));
+        // A plain delete has no step that saves work.
+        let mut plain = own.clone();
+        plain.action = Action::Remove(plain.paths.clone());
+        let plain = crate::store::check(&rule, &env, plain);
+        assert_eq!(plain.busy.as_deref(), Some("app: 1 file is not committed"));
     }
 
     #[test]
@@ -2680,7 +2691,16 @@ mod tests {
         assert_eq!(state("ahead"), (None, true));
         assert_eq!(state("secret"), (None, true));
         assert_eq!(state("detached"), (None, true));
-        assert_eq!(state("dirty").0.as_deref(), Some("1 file is not committed"));
+        assert_eq!(state("dirty"), (None, true));
+        let dirty = by_label(&items, "app  dirty");
+        assert!(dirty.saves);
+        let note = dirty.note.clone().unwrap();
+        assert!(
+            note.contains("Only here: 1 file is not committed."),
+            "{note}"
+        );
+        assert!(note.contains("patches in ~/unmerged"), "{note}");
+        assert!(!by_label(&items, "app  merged").saves);
         assert_eq!(state("used").0.as_deref(), Some("-zsh uses it"));
         let note = by_label(&items, "app  secret").note.clone().unwrap();
         assert!(note.contains("release.key"), "{note}");
@@ -2971,7 +2991,7 @@ mod tests {
             .filter(|item| item.busy.is_none())
             .cloned()
             .collect();
-        let outcome = nuke::nuke(&free, &mut |_| {});
+        let outcome = nuke::nuke(&free, &fixture.root.join("unmerged"), &mut |_| {});
         assert_eq!((outcome.deleted, outcome.errors), (4, Vec::new()));
         let (folders, files) = fsutil::entries(&root);
         let mut left: Vec<String> = folders.iter().map(|folder| name(folder)).collect();
@@ -3035,10 +3055,12 @@ mod tests {
         let key = by_label(&items, "key  app");
         assert_eq!((&key.busy, key.optional), (&None, true));
         assert!(key.note.as_deref().unwrap().contains("app/release.key"));
-        assert_eq!(
-            by_label(&items, "dirty  app").busy.as_deref(),
-            Some("app: 1 file is not committed")
-        );
+        // Such a row has a tick when its work has a copy.
+        let dirty = by_label(&items, "dirty  app");
+        assert_eq!((&dirty.busy, dirty.optional), (&None, true));
+        assert!(dirty.saves);
+        let note = dirty.note.as_deref().unwrap();
+        assert!(note.contains("app: 1 file is not committed"), "{note}");
     }
 
     #[test]

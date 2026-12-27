@@ -14,10 +14,11 @@ use cranpose_coroflow::{Handle, StateFlowCollect, rememberHandle};
 use cranpose_liquid::prelude::*;
 use cranpose_ui::widgets::{FlowRow, FlowSpec, Icon};
 
-use crate::fsutil::{ago, bytes};
+use crate::fsutil::{ago, bytes, tilde};
 use crate::history::Sample;
 use crate::icons;
 use crate::model::{Category, Item};
+use crate::patch;
 use crate::rules::{self, Rule};
 use crate::store::{AppState, Done, Running, Step, Store};
 
@@ -693,7 +694,12 @@ fn DoneLines(done: Done) {
                     }
                 },
             );
-            for (heading, lines) in [("Stayed", &done.stayed), ("Failed", &done.errors)] {
+            let saved: Vec<String> = done.saved.iter().map(|path| tilde(path)).collect();
+            for (heading, lines) in [
+                ("Stayed", &done.stayed),
+                ("Failed", &done.errors),
+                ("Saved", &saved),
+            ] {
                 for line in lines.iter().take(SHOWN_LINES) {
                     Text(
                         format!("{heading}: {line}"),
@@ -1131,11 +1137,27 @@ impl Question {
     fn new(rule: &'static Rule, state: &AppState) -> Self {
         let count = state.chosen(rule.id).len();
         let size = bytes(state.chosen_bytes(rule.id));
+        let saves = state
+            .chosen(rule.id)
+            .iter()
+            .filter(|item| item.saves)
+            .count();
+        let patches = match saves {
+            0 => String::new(),
+            1 => format!(
+                " 1 item holds work without a copy. That work goes to ~/{} as patches first.",
+                patch::FOLDER
+            ),
+            _ => format!(
+                " {saves} items hold work without a copy. That work goes to ~/{} as patches first.",
+                patch::FOLDER
+            ),
+        };
         Self {
             rule: rule.id,
             title: format!("Delete {} from {}?", items_text(count), rule.title),
             text: format!(
-                "This deletes {size} for good, without the Trash. {}",
+                "This deletes {size} for good, without the Trash.{patches} {}",
                 rule.about
             ),
         }
