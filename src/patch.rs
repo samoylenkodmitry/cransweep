@@ -822,6 +822,34 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_patch_and_a_late_change_are_noticed() {
+        let fixture = start("patch-proof");
+        let copy = fixture.clone_to("code/copy");
+        fs::write(copy.join("new.rs"), b"new\n").unwrap();
+        let review = checkout::review_now(&copy, None);
+        let scratch = Scratch::new(&copy).unwrap();
+        let mut parts = scratch.files(&review.unsaved[0]).unwrap();
+        let part = &mut parts[0];
+        let text = scratch.patch(&copy, part).unwrap();
+        let path = fixture.root.join("work.patch");
+        fs::write(&path, &text).unwrap();
+        scratch.prove(part, &path).unwrap();
+        let cut = String::from_utf8(text).unwrap().replace("+new", "+old");
+        fs::write(&path, cut).unwrap();
+        let error = scratch.prove(part, &path).unwrap_err();
+        assert!(error.contains("does not give its files back"), "{error}");
+        fs::write(&path, b"# only a head\n").unwrap();
+        assert!(scratch.prove(part, &path).is_err());
+        // Work that came while the patches were written.
+        scratch.unchanged().unwrap();
+        fs::write(copy.join("late.rs"), b"late").unwrap();
+        assert!(scratch.unchanged().is_err());
+        fs::remove_file(copy.join("late.rs")).unwrap();
+        fs::write(copy.join("new.rs"), b"newer\n").unwrap();
+        assert!(scratch.unchanged().is_err());
+    }
+
+    #[test]
     fn file_names_are_plain() {
         let dir = Path::new("/a/task 1/sub/app");
         assert_eq!(

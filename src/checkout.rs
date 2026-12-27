@@ -163,7 +163,7 @@ pub fn review(folder: &Path, repositories: &[PathBuf], kept: Option<&Path>) -> R
         let own = path.as_os_str().is_empty();
         let part = match kind(dir) {
             Some(Kind::Worktree { gitdir, repo }) => review_worktree(dir, &gitdir, &repo),
-            Some(Kind::Clone) => review_clone(dir, kept.filter(|_| own)),
+            Some(Kind::Clone) => review_clone(folder, dir, kept.filter(|_| own)),
             Some(Kind::Bare) => review_bare(dir),
             None => continue,
         };
@@ -222,8 +222,7 @@ pub fn review_worktree(dir: &Path, gitdir: &Path, repo: &Path) -> Review {
     let Some(head) = commit(dir, "HEAD") else {
         return Review::blocked("git can't read its commit");
     };
-    if branch(dir).is_some() || on_a_ref(dir, "HEAD", &["refs/heads", "refs/remotes", "refs/tags"])
-    {
+    if branch(dir).is_some() || on_a_ref(dir, "HEAD", ALL_REFS) {
         return review_files(dir, Some(repo), Vec::new(), &head, &head);
     }
     let reason = "its commits are on no branch";
@@ -257,7 +256,7 @@ fn unsaved_commits(
 ) -> Result<Unsaved, String> {
     // The boundary holds the commits of `refs` where the others start. The
     // newest one gives the smallest patch.
-    let mut args = vec!["rev-list", "--boundary", tip, "--not"];
+    let mut args = vec!["rev-list", "--ignore-missing", "--boundary", tip, "--not"];
     args.extend(refs);
     let listed = git(dir, &args).ok_or("git can't list its commits")?;
     let mut args = vec!["rev-list", "--no-walk=sorted", "--max-count=1"];
@@ -283,9 +282,9 @@ fn unsaved_commits(
     }
 }
 
-/// What a delete of the clone at `dir` would lose. `kept` is another clone
-/// of the same repository, which stays.
-pub fn review_clone(dir: &Path, kept: Option<&Path>) -> Review {
+/// What a delete of `folder` with the clone at `dir` in it would lose of the
+/// clone. `kept` is another clone of the same repository, which stays.
+pub fn review_clone(folder: &Path, dir: &Path, kept: Option<&Path>) -> Review {
     let gitdir = dir.join(".git");
     let worktrees = subdirs(&gitdir.join("worktrees")).len();
     if worktrees > 0 {
@@ -317,7 +316,11 @@ pub fn review_clone(dir: &Path, kept: Option<&Path>) -> Review {
         None => return Review::blocked("git can't list its stashes"),
     }
     // The commits that no branch of the server had at the last fetch.
-    let Some(unsaved) = git(dir, &["rev-list", "--all", "HEAD", "--not", "--remotes"]) else {
+    let pushed = pushed(folder, dir);
+    let pushed: Vec<&str> = pushed.iter().map(String::as_str).collect();
+    let mut args = vec!["rev-list", "--ignore-missing", "--all", "HEAD", "--not"];
+    args.extend(&pushed);
+    let Some(unsaved) = git(dir, &args) else {
         return Review::blocked("git can't list its commits");
     };
     let unsaved: HashSet<&str> = unsaved.lines().collect();
@@ -348,9 +351,7 @@ pub fn review_clone(dir: &Path, kept: Option<&Path>) -> Review {
         .filter(|(commit, _)| {
             unsaved.contains(commit)
                 && seen.insert(*commit)
-                && !kept.is_some_and(|kept| {
-                    on_a_ref(kept, commit, &["refs/heads", "refs/remotes", "refs/tags"])
-                })
+                && !kept.is_some_and(|kept| on_a_ref(kept, commit, ALL_REFS))
         })
         .collect();
     if lost.len() > MOST_TIPS {
@@ -365,7 +366,7 @@ pub fn review_clone(dir: &Path, kept: Option<&Path>) -> Review {
             .trim_start_matches("refs/heads/")
             .trim_start_matches("refs/tags/");
         let reason = format!("{name} has commits that are not pushed");
-        match unsaved_commits(dir, name, tip, &["--remotes"], &reason) {
+        match unsaved_commits(dir, name, tip, &pushed, &reason) {
             Ok(commits) => work.push(commits),
             Err(blocker) => return Review::blocked(blocker),
         }
@@ -376,6 +377,117 @@ pub fn review_clone(dir: &Path, kept: Option<&Path>) -> Review {
         .map_or(&head, |commits| &commits.base)
         .clone();
     review_files(dir, kept, work, &head, &base)
+}
+
+const ALL_REFS: &[&str] = &["refs/heads", "refs/remotes", "refs/tags"];
+
+// The commits that stay on a server when `folder` goes with the clone at
+// `dir`, as arguments for `git rev-list --ignore-missing`. A clone of a
+// folder on this Mac has that folder for a server. Such a folder can go too,
+// or it can have dropped a commit since the last fetch.
+fn pushed(folder: &Path, dir: &Path) -> Vec<String> {
+    // A chain of folders that are clones of each other ends here.
+    const DEPTH: usize = 4;
+    if local_sources(dir).is_empty() {
+        return vec!["--remotes".to_owned()];
+    }
+    let folder = folder.canonicalize();
+    let folder = folder.as_deref().unwrap_or(Path::new("/"));
+    pushed_commits(folder, dir, DEPTH).into_iter().collect()
+}
+
+fn pushed_commits(folder: &Path, dir: &Path, depth: usize) -> HashSet<String> {
+    if depth == 0 {
+        return HashSet::new();
+    }
+    // The commits that each source keeps when `folder` goes.
+    let sources: Vec<(String, PathBuf, Vec<String>)> = local_sources(dir)
+        .into_iter()
+        .map(|(name, source)| {
+            let goes = source
+                .canonicalize()
+                .is_ok_and(|real| real.starts_with(folder));
+            let kept = if goes {
+                pushed_commits(folder, &source, depth - 1)
+            } else {
+                tips(&source, ALL_REFS)
+            };
+            let prefix = format!("refs/remotes/{name}/");
+            (prefix, source, kept.into_iter().collect())
+        })
+        .collect();
+    let refs = git(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/remotes",
+        ],
+    )
+    .unwrap_or_default();
+    let mut pushed: HashSet<String> = refs
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(commit, name)| {
+            sources
+                .iter()
+                .filter(|(prefix, ..)| name.starts_with(prefix.as_str()))
+                .all(|(_, source, kept)| has_below(source, commit, kept))
+        })
+        .map(|(commit, _)| commit.to_owned())
+        .collect();
+    pushed.extend(sources.into_iter().flat_map(|(.., kept)| kept));
+    pushed
+}
+
+// Whether the repository at `dir` has `wanted` as one of `tips` or below them.
+fn has_below(dir: &Path, wanted: &str, tips: &[String]) -> bool {
+    if tips.iter().any(|tip| tip == wanted) {
+        return true;
+    }
+    if tips.is_empty() || commit(dir, wanted).is_none() {
+        return false;
+    }
+    let mut args = vec![
+        "rev-list",
+        "--ignore-missing",
+        "--max-count=1",
+        wanted,
+        "--not",
+    ];
+    args.extend(tips.iter().map(String::as_str));
+    git(dir, &args).is_some_and(|above| above.trim().is_empty())
+}
+
+// The commits of the refs under `refs` in the repository at `dir`.
+fn tips(dir: &Path, refs: &[&str]) -> HashSet<String> {
+    let mut args = vec!["for-each-ref", "--format=%(objectname)"];
+    args.extend(refs);
+    git(dir, &args)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+// The remotes of `dir` that are folders on this Mac, by name.
+fn local_sources(dir: &Path) -> Vec<(String, PathBuf)> {
+    git(dir, &["config", "-z", "--get-regexp", r"^remote\..*\.url$"])
+        .unwrap_or_default()
+        .split('\0')
+        .filter_map(|entry| {
+            let (key, url) = entry.split_once('\n')?;
+            let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
+            let path = match url.split_once("://") {
+                Some(("file", path)) => path,
+                Some(_) => return None,
+                // host:path is an address for ssh, unless a slash comes first.
+                None if url.split('/').next()?.contains(':') => return None,
+                None => url,
+            };
+            Some((name.to_owned(), dir.join(path)))
+        })
+        .collect()
 }
 
 // A clone with more branches and tags without a copy stays: nobody reads so
@@ -493,6 +605,24 @@ fn on_a_ref(dir: &Path, commit: &str, refs: &[&str]) -> bool {
     git(dir, &args).is_some_and(|found| !found.trim().is_empty())
 }
 
+// Whether git left files of the commit out of the folder. A patch of such a
+// checkout would delete them.
+fn is_sparse(dir: &Path) -> bool {
+    let index = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    );
+    if !index.is_some_and(|index| Path::new(index.trim_end_matches('\n')).exists()) {
+        return true;
+    }
+    git(dir, &["ls-files", "-v", "-z"]).is_none_or(|listed| {
+        listed
+            .split('\0')
+            .filter_map(|entry| entry.strip_prefix("S "))
+            .any(|path| fs::symlink_metadata(dir.join(path)).is_err())
+    })
+}
+
 /// What `git status` tells about the files of a checkout.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Status {
@@ -560,6 +690,9 @@ fn review_files(
         };
         if status.conflict() {
             return Review::blocked("a file has a merge conflict");
+        }
+        if is_sparse(dir) {
+            return Review::blocked(format!("{reason} and git left out some of its files"));
         }
         if let Some(obstacle) = patch::obstacle(dir) {
             return Review::blocked(format!("{reason} and {obstacle}"));
@@ -790,6 +923,14 @@ pub mod tests {
         assert!(blocker().contains("a git filter"), "{}", blocker());
         fs::remove_file(dir.join("art.psd")).unwrap();
         fs::remove_file(dir.join(".gitattributes")).unwrap();
+        // A sparse checkout lacks files, and a patch would delete them.
+        run(&dir, &["update-index", "--skip-worktree", "Cargo.toml"]);
+        fs::remove_file(dir.join("Cargo.toml")).unwrap();
+        assert_eq!(blocker(), "");
+        fs::write(dir.join("new.rs"), b"new").unwrap();
+        assert!(blocker().contains("left out"), "{}", blocker());
+        fs::remove_file(dir.join("new.rs")).unwrap();
+        run(&dir, &["update-index", "--no-skip-worktree", "Cargo.toml"]);
         // A stash that does not apply leaves two versions and no mark of a
         // merge.
         fs::write(dir.join("Cargo.toml"), b"[package]\n# a\n").unwrap();
@@ -854,29 +995,99 @@ pub mod tests {
                 copy.to_str().unwrap(),
             ],
         );
-        assert_eq!(review_clone(&copy, None), Review::default());
+        assert_eq!(review_clone(&copy, &copy, None), Review::default());
         run(&copy, &["checkout", "-q", "-b", "idea"]);
         fs::write(copy.join("idea.rs"), b"idea").unwrap();
         commit(&copy, "idea");
         run(&copy, &["checkout", "-q", "main"]);
         assert_eq!(
-            savable(&review_clone(&copy, Some(&fixture.repo))),
+            savable(&review_clone(&copy, &copy, Some(&fixture.repo))),
             "idea has commits that are not pushed"
         );
         run(
             &fixture.repo,
             &["fetch", "-q", copy.to_str().unwrap(), "idea:idea"],
         );
-        assert_eq!(review_clone(&copy, Some(&fixture.repo)), Review::default());
+        assert_eq!(
+            review_clone(&copy, &copy, Some(&fixture.repo)),
+            Review::default()
+        );
         fs::write(copy.join("Cargo.toml"), b"[package]\n# x\n").unwrap();
         run(&copy, &["stash", "-q"]);
         assert_eq!(
-            review_clone(&copy, Some(&fixture.repo)).blocker.as_deref(),
+            review_clone(&copy, &copy, Some(&fixture.repo))
+                .blocker
+                .as_deref(),
             Some("it holds 1 stash")
         );
         assert_eq!(
-            savable(&review_clone(&fixture.repo, None)),
+            savable(&review_clone(&fixture.repo, &fixture.repo, None)),
             "idea has commits that are not pushed"
+        );
+    }
+
+    #[test]
+    fn a_source_that_goes_too_is_no_server() {
+        let fixture = Fixture::new("source");
+        let task = fixture.root.join("code/task");
+        let (source, copy) = (task.join("source"), task.join("copy"));
+        fs::create_dir_all(&task).unwrap();
+        let clone = |from: &Path, to: &Path| {
+            let paths = [from.to_str().unwrap(), to.to_str().unwrap()];
+            run(&fixture.root, &["clone", "-q", paths[0], paths[1]]);
+        };
+        clone(&fixture.root.join("origin.git"), &source);
+        let server = super::commit(&source, "HEAD").unwrap();
+        clone(&source, &copy);
+        // The server of the source has all commits of both.
+        assert_eq!(review_now(&task, None), Review::default());
+        fs::write(source.join("x.rs"), b"x").unwrap();
+        commit(&source, "x");
+        run(&copy, &["pull", "-q"]);
+        // The source drops the commit. Only the copy has it now.
+        run(&source, &["reset", "-q", "--hard", "HEAD~1"]);
+        fs::write(copy.join("y.rs"), b"y").unwrap();
+        for folder in [&task, &copy] {
+            let review = review_now(folder, None);
+            assert!(savable(&review).contains("main has commits that are not pushed"));
+            assert_eq!(review.unsaved.len(), 2);
+            for work in &review.unsaved {
+                assert_eq!(work.base, server, "{}", work.reason);
+            }
+        }
+        // A source that stays and has the commit is a server.
+        run(&source, &["merge", "-q", "--ff-only", "HEAD@{1}"]);
+        let review = review_now(&copy, None);
+        assert_eq!(savable(&review), "1 file is not committed");
+        assert_ne!(review.unsaved[0].base, server);
+        // One that is gone is none.
+        fs::rename(&source, task.join("away")).unwrap();
+        let blocker = review_now(&copy, None).blocker.unwrap();
+        assert_eq!(blocker, "main has commits that are not pushed");
+    }
+
+    #[test]
+    fn remotes_on_this_mac_are_known() {
+        let fixture = Fixture::new("remotes");
+        let repo = &fixture.repo;
+        for (name, url) in [
+            ("a", "https://example.com/a.git"),
+            ("b", "git@example.com:b.git"),
+            ("c", "file:///srv/c"),
+            ("d", "../d"),
+            ("e", "/srv/x:y"),
+        ] {
+            run(repo, &["remote", "add", name, url]);
+        }
+        let mut found = local_sources(repo);
+        found.retain(|(name, _)| name != "origin");
+        assert_eq!(
+            found,
+            [
+                ("c".to_owned(), PathBuf::from("/srv/c")),
+                ("d".to_owned(), repo.join("../d")),
+                ("e".to_owned(), PathBuf::from("/srv/x:y")),
+            ]
         );
     }
 
@@ -989,7 +1200,7 @@ pub mod tests {
         run(&fixture.repo, &["tag", "-a", "-m", "x", "keep"]);
         run(&fixture.repo, &["checkout", "-q", "main"]);
         assert_eq!(
-            savable(&review_clone(&fixture.repo, None)),
+            savable(&review_clone(&fixture.repo, &fixture.repo, None)),
             "keep has commits that are not pushed"
         );
         run(
@@ -997,7 +1208,10 @@ pub mod tests {
             &["push", "-q", "origin", "keep^{}:refs/heads/kept"],
         );
         run(&fixture.repo, &["fetch", "-q", "origin"]);
-        assert_eq!(review_clone(&fixture.repo, None), Review::default());
+        assert_eq!(
+            review_clone(&fixture.repo, &fixture.repo, None),
+            Review::default()
+        );
     }
 
     #[test]

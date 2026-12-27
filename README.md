@@ -35,7 +35,7 @@ Some work exists only in a checkout:
 - a commit on no branch
 - in a clone, a commit of a branch or a tag that is neither pushed nor in the clone that stays
 
-A checkout with such work has no tick, and its row names the work. When you tick it, the delete first saves the work as patches in `~/unmerged/<repository>/`. The files get one patch. Each branch or tag gets one of its own. Staged files get one when they differ from those in the folder. The head of a patch names the old folder, the branch, the commits with their messages and the commit where the patch starts. The server, the clone that stays or the repository of the worktree has that commit. To get the work back:
+A checkout with such work has no tick, and its row names the work. When you tick it, the delete first saves the work as patches in `~/unmerged/<repository>/`. The files get one patch. Each branch or tag gets one of its own. Staged files get one when they differ from those in the folder. The head of a patch names the old folder, the branch, the commits with their messages and the commit where the patch starts. The server, the clone that stays or the repository of the worktree has that commit. A clone of a folder on this Mac has that folder for a server, as long as the folder stays and has the commit. To get the work back:
 
 ```sh
 git switch --detach <commit from "Apply on commit">
@@ -48,6 +48,7 @@ No patch can save these, so a checkout with one of them stays:
 
 - a branch without a commit that the server has
 - commits that change no file together
+- changes in a sparse checkout
 - new files of more than 50 MB together, or a patch of more than 100 MB
 - files that Git LFS or another git filter changes
 - more than 50 branches and tags with commits that are not pushed
