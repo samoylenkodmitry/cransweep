@@ -26,8 +26,37 @@ Each kind of trash has a rule in `src/rules.rs`:
 | Old IDE versions | settings, plugins and logs of Android Studio and JetBrains versions that have a newer version and no installed app. They have no tick. | it changed in the last 7 days |
 | Xcode leftovers | DerivedData, compiled Clang modules, simulator runtimes without a simulator, data of deleted simulators, old device support. When macOS cannot list the simulators, all runtimes show without a tick. | Xcode runs |
 | Android SDK extras | NDKs and build tools older than the two newest, system images that no emulator uses | an emulator runs |
+| Big old files | files of 100 MB or more under the home folder that nothing changed, moved or copied for a month. They have no tick, and no button ticks them all. The next section says which folders have no row. | a program has it open, it is locked or you may not delete in its folder |
+| Big old files on attached disks | the same on USB disks, cards and other attached disks. The card tells the free space of each disk. | the same |
 
-Items in use show a warning with the reason and are never deleted. An item without a tick is free to go, but its delete costs more than a new build or download, so you pick it. A delete asks first and does not use the Trash. Deletes only reach paths at least two levels below the home folder, four levels below `/private/var/folders`, the entries of `/private/tmp` or the entries of the scratch folder of Claude Code. A folder there that holds sessions never goes whole.
+## What counts as old
+
+The slider at the top of the window sets how long something must be untouched to count as old. Its scale is logarithmic and goes from 5 minutes to 5 years. Until you move it, each card has its own limit: 8 hours for checkouts, a day for agent scratch folders, temporary files and series of folders, a month for big files. A move sets one limit for all of them. "Use own limits" gives each card its own limit back. The table names these own limits.
+
+The cards follow the slider at once, as a scan keeps what it found at any age. Cransweep saves the limit, and `--list` uses it too. A delete works with the limit and the scan that you saw when you pressed the button, so nothing that got old later goes with it. Below the own limit of a card the slider adds rows without a tick, as a pause of minutes does not tell that the work ended. Build folders, caches and toolchains use a date only to see whether something works with them now, so the slider does not move their limits.
+
+## Big old files
+
+The age of a file is the newest of its change, its access date and the date of its entry in the file system. A film from an old archive has old dates, but its entry is new, so the file is young on the day when you unpack it.
+
+macOS moves the access date only for some reads. When a program reads a file each day without a change of it, the date can stay where it is. So a file in use can have a row. Look at the name before you tick it.
+
+These have no row:
+
+- `~/Library`, `~/Applications`, the Trash, the folders of package managers and toolchains, the CI folders and `~/unmerged`
+- the chats and files of agents in `~/.claude`, `~/.codex` and `~/.gemini`
+- git repositories, `node_modules`, `site-packages`, build folders and each folder with a `CACHEDIR.TAG`
+- folders that Finder shows as one file, such as apps, libraries of Photos, projects of Final Cut and virtual machines
+- a file with a second name, as the delete of one name frees nothing
+- a file in iCloud that is not on this Mac
+
+A delete looks at the file once more. When its inode, size or dates are not those of the scan, the file stays. The question before the delete names the files. A row says when a clone or a snapshot shares the blocks of the file, as the delete then frees less.
+
+An attached disk is a local volume that Finder shows and that you can write to. Cransweep reads the list of mounts from the kernel, which asks no server for it. It never touches SMB, NFS, WebDAV, a Tailscale drive or a FUSE mount, so a share without an answer can't hold up a scan. A disk image and a disk with backups of Time Machine stay out too. On a disk with macOS the system folders and the libraries of its users have no row.
+
+The walks for big files run beside the queue. Other cards and deletes do not wait for them. A disk that gives no folder for a minute is left out, and its card says so. The first scan makes macOS ask whether Cransweep may read Desktop, Documents, Downloads and removable disks. The other cards work without this permission.
+
+Items in use show a warning with the reason and are never deleted. An item without a tick is free to go, but its delete costs more than a new build or download, so you pick it. A delete asks first and does not use the Trash. Apart from single big files, deletes only reach paths at least two levels below the home folder, four levels below `/private/var/folders`, the entries of `/private/tmp` or the entries of the scratch folder of Claude Code. A folder there that holds sessions never goes whole.
 
 Some work exists only in a checkout:
 
@@ -67,7 +96,7 @@ Copies of projects and series of folders can hold files without another copy. Cr
 
 Scans and deletes wait in one queue and run one after another. A card whose delete waits says so. A bar at the bottom of the window shows the step that runs: the check that the items are still free, the delete with the item, the bytes freed and the files removed, then the scan of what is left. A delete goes on past an entry that it can't remove. It gives a folder of the item write permission and unlocks a locked file when the system refuses the first try. After the delete, the card lists the items that stayed in use and the entries that failed.
 
-Cransweep keeps the size of each rule at each scan in `~/Library/Application Support/Cransweep/history.json`. A card shows those sizes as bars and, after a delete, how much came back since then. The bytes freed are those that the disk got back: a file with a second name counts nothing, and a clone counts only the blocks that no other file shares. The folder around a deleted one keeps its date, so a worktree does not look new after the delete of its build folder.
+Cransweep keeps the size of each rule at each scan and the limit of the slider in `~/Library/Application Support/Cransweep/history.json`. A card shows those sizes as bars and, after a delete, how much came back since then. The bytes freed are those that the disk got back: a file with a second name counts nothing, and a clone counts only the blocks that no other file shares. The folder around a deleted one keeps its date, so a worktree does not look new after the delete of its build folder.
 
 ## Download
 
@@ -93,11 +122,12 @@ cargo run --release
 cargo test
 cargo test --test window_robot --features robot
 cargo test --test delete_robot --features robot
+cargo test --test files_robot --features robot
 cargo test --test rows_robot --features robot
 cargo test --test icon_robot --features robot
 ```
 
-The window robot opens a hidden window, waits for the scan, opens a card and saves pictures to `target/captures`. It never presses a delete button. The delete robot makes a scratch home folder with build folders and a Codex worktree, with a read-only folder and a locked file among them. It runs the window there with only the rules that look in the home folder (`CRANSWEEP_RULES=builds,codex-worktrees,worktrees`), presses Delete on three cards in a row and checks that the deletes run to the end. A worktree with a file that is not committed and one that is not merged must still be there. Then the robot ticks both and presses Delete again. The file must be in a patch in the scratch home folder. The rows robot opens a card with 130 rows, which is more than one GPU texture holds. It checks each row in the picture against the layout. `CRANPOSE_ROBOT_CAPTURE_SCALE=2` makes the pictures of the window and rows robots as sharp as on a Retina display. The icon robot draws `assets/icon.png` with Cranpose.
+The window robot opens a hidden window, waits for the scan, opens a card and saves pictures to `target/captures`. It never presses a delete button. The delete robot makes a scratch home folder with build folders and a Codex worktree, with a read-only folder and a locked file among them. It runs the window there with only the rules that look in the home folder (`CRANSWEEP_RULES=builds,codex-worktrees,worktrees`), presses Delete on three cards in a row and checks that the deletes run to the end. A worktree with a file that is not committed and one that is not merged must still be there. Then the robot ticks both and presses Delete again. The file must be in a patch in the scratch home folder. The files robot makes a scratch home folder with three films and puts the clock of the scan forty days ahead (`CRANSWEEP_LATER`, which only a build with the `robot` feature reads). It moves the slider to five years and to one day, ticks one film and deletes it. The other films must still be there. The rows robot opens a card with 130 rows, which is more than one GPU texture holds. It checks each row in the picture against the layout. `CRANPOSE_ROBOT_CAPTURE_SCALE=2` makes the pictures of the robots as sharp as on a Retina display. The icon robot draws `assets/icon.png` with Cranpose.
 
 CI runs the format check, Clippy and the unit tests on each push and pull request. The robots need a GPU and run only on a developer's Mac.
 

@@ -1,7 +1,8 @@
 //! The state the window shows, and the scans and deletes that change it.
 //! Scans and deletes wait in one queue and run one after another on a
 //! thread of their own. They post what they do into a state flow, so the
-//! window shows each step.
+//! window shows each step. The walks for big files run beside the queue, as an
+//! attached disk can need minutes.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -11,18 +12,36 @@ use std::time::{Duration, Instant, SystemTime};
 use coroflow::{MutableStateFlow, StateFlow};
 
 use crate::checkout;
+use crate::files;
 use crate::fsutil::{self, Disk};
 use crate::history::History;
-use crate::model::{Action, Item};
+use crate::model::{Action, Item, Line, Stamp};
 use crate::nuke::{self, Progress};
 use crate::patch;
-use crate::rules::{self, Env, Rule};
+use crate::rules::{self, Env, Keeps, Rule};
 
 /// What one rule found in the last scan.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Found {
+    /// The items of the card: those of `scanned` after the age limit.
     pub items: Vec<Item>,
     pub done: bool,
+    /// What the scan found, of any age.
+    pub scanned: Arc<Vec<Item>>,
+    /// The time of the scan. The ages count from here: nobody knows what
+    /// changed after it.
+    pub at: Option<SystemTime>,
+    /// Lines for the card, such as the free space of an attached disk.
+    pub told: Vec<Line>,
+}
+
+impl Found {
+    // The items under another age limit.
+    fn relist(&mut self, rule: &Rule, age: Option<Duration>) {
+        if let Some(at) = self.at {
+            self.items = rule.listed(&self.scanned, at, age);
+        }
+    }
 }
 
 /// The step of a delete that runs now.
@@ -100,6 +119,8 @@ pub struct Message {
 pub struct AppState {
     pub found: BTreeMap<&'static str, Found>,
     pub scanning: bool,
+    /// The rules whose walk for big files runs beside the queue.
+    pub walking: BTreeSet<&'static str>,
     /// A scan the person asked for while a delete runs.
     pub scan_waits: bool,
     /// The ticks the person set or cleared. Every other free item is
@@ -121,6 +142,7 @@ impl AppState {
         Self {
             found: BTreeMap::new(),
             scanning: false,
+            walking: BTreeSet::new(),
             scan_waits: false,
             ticks: BTreeMap::new(),
             running: None,
@@ -131,6 +153,12 @@ impl AppState {
             history: History::load(),
             scanned_at: None,
         }
+    }
+
+    /// The age that the slider sets for all cards that judge by age. Without
+    /// it each has its own limit.
+    pub fn age(&self) -> Option<Duration> {
+        self.history.old_after.map(Duration::from_secs)
     }
 
     /// The rule whose delete runs now.
@@ -202,7 +230,17 @@ enum Job {
     Nuke {
         rule: &'static Rule,
         asked: Vec<Asked>,
+        limit: Limit,
     },
+}
+
+// What made the items old in the list in which the person ticked them.
+#[derive(Clone, Copy)]
+struct Limit {
+    age: Option<Duration>,
+    /// The time of the scan from which the ages count. What gets old after it
+    /// was not in the list.
+    at: Option<SystemTime>,
 }
 
 /// An item that the person asked to delete, as the window showed it.
@@ -210,6 +248,36 @@ struct Asked {
     id: String,
     /// The window said that the item holds work without a copy.
     saves: bool,
+    /// The file, when the item is one.
+    seen: Option<Stamp>,
+}
+
+impl Asked {
+    fn new(item: &Item) -> Self {
+        Self {
+            id: item.id.clone(),
+            saves: item.saves,
+            seen: stamp(item),
+        }
+    }
+}
+
+// Drops the tick of each row that now stands for other entries than the ones
+// ticked by the person.
+fn forget_grown(ticks: &mut BTreeMap<String, bool>, before: &[Item], after: &[Item]) {
+    for item in after {
+        let old = before.iter().find(|old| old.id == item.id);
+        if old.is_some_and(|old| old.paths != item.paths) && ticks.get(&item.id) == Some(&true) {
+            ticks.remove(&item.id);
+        }
+    }
+}
+
+fn stamp(item: &Item) -> Option<Stamp> {
+    match item.action {
+        Action::RemoveFile { seen, .. } => Some(seen),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -258,8 +326,12 @@ impl Store {
         });
     }
 
-    /// Ticks or unticks every free item of `rule`.
+    /// Ticks or unticks every free item of `rule`. The person ticks each big
+    /// file by itself.
     pub fn tick_all(&self, rule: &str, ticked: bool) {
+        if ticked && self.rules.iter().any(|one| one.id == rule && one.files()) {
+            return;
+        }
         self.state.update(|state| {
             let mut next = state.clone();
             if let Some(found) = state.found.get(rule) {
@@ -269,6 +341,27 @@ impl Store {
             }
             next
         });
+    }
+
+    /// Sets the age from which things count as old, or gives each rule its own
+    /// limit back. The cards change at once: a scan keeps items of any age.
+    pub fn set_age(&self, age: Option<Duration>) {
+        if self.state.value().age() == age {
+            return;
+        }
+        self.state.update(|state| {
+            let mut next = state.clone();
+            next.history.old_after = age.map(|age| age.as_secs());
+            for rule in self.rules {
+                if let (Keeps::Young(_), Some(found)) = (rule.keeps, next.found.get_mut(rule.id)) {
+                    let before = std::mem::take(&mut found.items);
+                    found.relist(rule, age);
+                    forget_grown(&mut next.ticks, &before, &found.items);
+                }
+            }
+            next
+        });
+        self.state.value().history.save();
     }
 
     pub fn dismiss_message(&self) {
@@ -302,16 +395,12 @@ impl Store {
         let Some(rule) = self.rules.iter().find(|rule| rule.id == rule_id) else {
             return;
         };
-        let asked: Vec<Asked> = self
-            .state
-            .value()
-            .chosen(rule.id)
-            .into_iter()
-            .map(|item| Asked {
-                id: item.id.clone(),
-                saves: item.saves,
-            })
-            .collect();
+        let state = self.state.value();
+        let limit = Limit {
+            age: state.age(),
+            at: state.found.get(rule.id).and_then(|found| found.at),
+        };
+        let asked: Vec<Asked> = state.chosen(rule.id).into_iter().map(Asked::new).collect();
         if asked.is_empty() {
             return;
         }
@@ -320,12 +409,13 @@ impl Store {
             Job::Nuke {
                 rule: queued,
                 asked,
-            } if queued.id == rule.id => Some(asked),
+                limit,
+            } if queued.id == rule.id => Some((asked, limit)),
             _ => None,
         });
         match queued {
-            Some(queued) => *queued = asked,
-            None => queue.jobs.push_back(Job::Nuke { rule, asked }),
+            Some((queued, old)) => (*queued, *old) = (asked, limit),
+            None => queue.jobs.push_back(Job::Nuke { rule, asked, limit }),
         }
         self.state.update(|state| {
             let mut next = state.clone();
@@ -354,7 +444,7 @@ impl Store {
     }
 
     // Runs the jobs of the queue until it is empty.
-    fn work(&self) {
+    fn work(self: &Arc<Self>) {
         loop {
             let job = {
                 let mut queue = self.lock();
@@ -368,26 +458,37 @@ impl Store {
             };
             match job {
                 Job::Scan => self.run_scan(),
-                Job::Nuke { rule, asked } => self.run_nuke(rule, &asked),
+                Job::Nuke { rule, asked, limit } => self.run_nuke(rule, &asked, limit),
             }
         }
     }
 
-    fn run_scan(&self) {
+    fn run_scan(self: &Arc<Self>) {
+        let running = self.state.value().walking;
+        let walks: Vec<&'static Rule> = self
+            .rules
+            .iter()
+            .filter(|rule| rule.files() && !running.contains(rule.id))
+            .collect();
         self.state.update(|state| {
             let mut next = state.clone();
             next.scanning = true;
             next.scan_waits = false;
+            next.walking.extend(walks.iter().map(|rule| rule.id));
             for found in next.found.values_mut() {
                 found.done = false;
             }
             next
         });
-        let env = Env::read();
+        let env = Arc::new(Env::read());
+        for rule in walks {
+            let (store, env) = (Arc::clone(self), Arc::clone(&env));
+            std::thread::spawn(move || store.walk(rule, &env));
+        }
         std::thread::scope(|scope| {
-            for rule in self.rules {
+            for rule in self.rules.iter().filter(|rule| !rule.files()) {
                 let env = &env;
-                scope.spawn(move || self.post(rule, scan_rule(rule, env)));
+                scope.spawn(move || self.post(rule, env, scan(rule, env)));
             }
         });
         self.state.update(|state| {
@@ -400,19 +501,34 @@ impl Store {
         });
     }
 
-    fn post(&self, rule: &'static Rule, items: Vec<Item>) {
-        let at = fsutil::unix(SystemTime::now());
+    // Finds the big files of `rule` beside the queue. A delete can run at the
+    // same time, so the files are looked at once more at the end.
+    fn walk(&self, rule: &'static Rule, env: &Env) {
+        let found = (rule.find)(env);
+        self.post(rule, env, files::look_again(env, &found));
         self.state.update(|state| {
             let mut next = state.clone();
-            let bytes = items.iter().map(|item| item.bytes).sum();
+            next.walking.remove(rule.id);
+            next.history.save();
+            next
+        });
+    }
+
+    fn post(&self, rule: &'static Rule, env: &Env, scanned: Vec<Item>) {
+        let at = fsutil::unix(SystemTime::now());
+        let mut found = Found {
+            done: true,
+            scanned: Arc::new(scanned),
+            at: Some(env.now),
+            told: env.told(rule.id),
+            ..Found::default()
+        };
+        self.state.update(|state| {
+            let mut next = state.clone();
+            found.relist(rule, next.age());
+            let bytes = found.items.iter().map(|item| item.bytes).sum();
             next.history.record_scan(rule.id, bytes, at);
-            next.found.insert(
-                rule.id,
-                Found {
-                    items: items.clone(),
-                    done: true,
-                },
-            );
+            next.found.insert(rule.id, found.clone());
             next
         });
     }
@@ -430,14 +546,25 @@ impl Store {
         });
     }
 
-    fn run_nuke(&self, rule: &'static Rule, asked: &[Asked]) {
+    // Scans `rule` again around a delete. The big files that the last scan
+    // found are looked at once more: a walk of a disk can take minutes.
+    fn scan_again(&self, rule: &'static Rule, env: &Env) -> Vec<Item> {
+        if !rule.files() {
+            return scan(rule, env);
+        }
+        let found = self.state.value().found.get(rule.id).cloned();
+        files::look_again(env, &found.unwrap_or_default().scanned)
+    }
+
+    fn run_nuke(&self, rule: &'static Rule, asked: &[Asked], limit: Limit) {
         let mut progress = Progress {
             items: asked.len(),
             ..Progress::default()
         };
         self.set_running(rule.id, Step::Checking, &progress);
-        let fresh = scan_rule(rule, &Env::read());
-        let (items, stayed) = still_free(asked, fresh);
+        let env = Env::read();
+        let scanned = self.scan_again(rule, &env);
+        let (items, stayed) = pick(rule, asked, &scanned, env.now, limit);
         progress.items = items.len();
         progress.total = items.iter().map(|item| item.bytes).sum();
         self.set_running(rule.id, Step::Deleting, &progress);
@@ -452,9 +579,21 @@ impl Store {
         progress.item = items.len();
         progress.freed = outcome.freed;
         self.set_running(rule.id, Step::Measuring, &progress);
-        let rescanned = scan_rule(rule, &Env::read());
+        let env = Env::read();
+        let mut found = Found {
+            done: true,
+            scanned: Arc::new(self.scan_again(rule, &env)),
+            at: Some(env.now),
+            told: self
+                .state
+                .value()
+                .found
+                .get(rule.id)
+                .map(|found| found.told.iter().map(files::told_again).collect())
+                .unwrap_or_default(),
+            ..Found::default()
+        };
         let after = fsutil::disk().free;
-        let left: u64 = rescanned.iter().map(|item| item.bytes).sum();
         let done = Done {
             asked: asked.len(),
             deleted: outcome.deleted,
@@ -473,19 +612,16 @@ impl Store {
         );
         self.state.update(|state| {
             let mut next = state.clone();
+            found.relist(rule, next.age());
+            found.done = !next.walking.contains(rule.id);
+            let left = found.items.iter().map(|item| item.bytes).sum();
             next.history.record_nuke(
                 rule.id,
                 outcome.freed,
                 left,
                 fsutil::unix(SystemTime::now()),
             );
-            next.found.insert(
-                rule.id,
-                Found {
-                    items: rescanned.clone(),
-                    done: true,
-                },
-            );
+            next.found.insert(rule.id, found.clone());
             next.running = None;
             next.disk = fsutil::disk();
             next.message = Some(Message {
@@ -505,13 +641,38 @@ impl Default for Store {
     }
 }
 
+// The items of `scanned` that a delete of the items `asked` may delete, then a
+// line for each one that stays.
+fn pick(
+    rule: &Rule,
+    asked: &[Asked],
+    scanned: &[Item],
+    now: SystemTime,
+    limit: Limit,
+) -> (Vec<Item>, Vec<String>) {
+    let fresh = rule.listed(scanned, limit.at.unwrap_or(now), limit.age);
+    still_free(asked, fresh, |id| {
+        let item = scanned.iter().find(|item| item.id == id)?;
+        Some(rules::changed(now, item.newest?))
+    })
+}
+
 // The items of `fresh` that the person asked to delete and that are still as
-// the window showed them, then a line for each one that stays.
-fn still_free(asked: &[Asked], mut fresh: Vec<Item>) -> (Vec<Item>, Vec<String>) {
+// the window showed them, then a line for each one that stays. `young` says why
+// an item has no row any more, when it is still there.
+fn still_free(
+    asked: &[Asked],
+    mut fresh: Vec<Item>,
+    young: impl Fn(&str) -> Option<String>,
+) -> (Vec<Item>, Vec<String>) {
     let mut stayed = Vec::new();
-    for Asked { id, saves } in asked {
+    for Asked { id, saves, seen } in asked {
         match fresh.iter_mut().find(|item| &item.id == id) {
             Some(item) => {
+                if *seen != stamp(item) {
+                    item.busy
+                        .get_or_insert_with(|| "it is not the file of the scan".to_owned());
+                }
                 if item.saves && !saves {
                     item.busy
                         .get_or_insert_with(|| "it has new work without a copy".to_owned());
@@ -521,8 +682,9 @@ fn still_free(asked: &[Asked], mut fresh: Vec<Item>) -> (Vec<Item>, Vec<String>)
                 }
             }
             None => stayed.push(format!(
-                "{}: went away",
-                id.split_once(':').map_or(id.as_str(), |(_, path)| path)
+                "{}: {}",
+                id.split_once(':').map_or(id.as_str(), |(_, path)| path),
+                young(id).unwrap_or_else(|| "went away".to_owned())
             )),
         }
     }
@@ -530,13 +692,19 @@ fn still_free(asked: &[Asked], mut fresh: Vec<Item>) -> (Vec<Item>, Vec<String>)
     (fresh, stayed)
 }
 
-/// Finds and measures the items of `rule`, the largest first.
-pub fn scan_rule(rule: &Rule, env: &Env) -> Vec<Item> {
+/// The items of `rule` as its card lists them, the largest first. `age` is the
+/// limit that the slider sets.
+pub fn scan_rule(rule: &Rule, env: &Env, age: Option<Duration>) -> Vec<Item> {
+    rule.listed(&scan(rule, env), env.now, age)
+}
+
+// Finds and measures the items of `rule`, of any age.
+fn scan(rule: &Rule, env: &Env) -> Vec<Item> {
     let found = (rule.find)(env);
-    let mut items = fsutil::parallel(&found, |item| check(rule, env, item.clone()));
-    items.retain(|item| item.bytes >= rule.min_bytes);
-    items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.label.cmp(&b.label)));
-    items
+    if rule.files() {
+        return files::look_again(env, &found);
+    }
+    fsutil::parallel(&found, |item| check(rule, env, item.clone()))
 }
 
 // Measures `item` and says why it stays, when it does.
@@ -555,10 +723,10 @@ pub(crate) fn check(rule: &Rule, env: &Env, mut item: Item) -> Item {
         item = item.busy(Some(format!("another disk is mounted at {mount}")));
     }
     // A change after the start of the scan is newer than `env.now`.
-    if let (Some(fresh), Some(newest)) = (rule.fresh_for, item.newest)
-        && fsutil::younger(env.now, newest, fresh)
+    if let (Keeps::InUse(limit), Some(newest)) = (rule.keeps, item.newest)
+        && fsutil::younger(env.now, newest, limit)
     {
-        item = item.busy(Some(format!("changed {}", fsutil::ago(env.now, newest))));
+        item = item.busy(Some(rules::changed(env.now, newest)));
     }
     if !rule.asks_git || item.busy.is_some() || item.bytes < rule.min_bytes {
         return item;
@@ -640,14 +808,14 @@ mod tests {
             category: Category::Builds,
             icon: "",
             about: "",
-            fresh_for: Some(Duration::from_secs(60)),
+            keeps: Keeps::InUse(Duration::from_secs(60)),
             min_bytes: 0,
             asks_git: false,
             find,
         };
         let mut env = Env::read();
         env.now = SystemTime::now() - Duration::from_secs(5);
-        let items = scan_rule(&rule, &env);
+        let items = scan_rule(&rule, &env, None);
         assert_eq!(items[0].busy.as_deref(), Some("changed just now"));
         std::fs::remove_file(&items[0].paths[0]).unwrap();
     }
@@ -683,8 +851,9 @@ mod tests {
         .map(|(name, saves)| Asked {
             id: format!("worktrees:/a/{name}"),
             saves,
+            seen: None,
         });
-        let (free, stayed) = still_free(&asked, fresh);
+        let (free, stayed) = still_free(&asked, fresh, |_| None);
         let free: Vec<&str> = free.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(free, ["/a/told", "/a/clean"]);
         assert_eq!(
@@ -694,6 +863,59 @@ mod tests {
                 "/a/gone: went away"
             ]
         );
+    }
+
+    // Entries of a temporary folder that share one row, by minutes of age.
+    fn entries(now: SystemTime, ages: &[u64]) -> Vec<Item> {
+        ages.iter()
+            .map(|minutes| {
+                let path = PathBuf::from(format!("/a/{minutes}"));
+                let id = path.to_string_lossy().into_owned();
+                let mut entry = Item::new("temp-files", &id, &id, Action::Remove(vec![path]));
+                entry.paths = vec![PathBuf::from(id)];
+                entry.bytes = 10_000_000;
+                entry.newest = Some(now - Duration::from_secs(minutes * 60));
+                entry.loose = true;
+                entry
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_delete_takes_only_what_was_old_at_the_scan() {
+        let rule = rules::rule("temp-files").unwrap();
+        let scan = SystemTime::now();
+        let scanned = entries(scan, &[600, 50]);
+        let hour = Some(Duration::from_secs(3_600));
+        let shown = rule.listed(&scanned, scan, hour);
+        assert_eq!(shown[0].paths, [Path::new("/a/600")]);
+        let asked: Vec<Asked> = shown.iter().map(Asked::new).collect();
+        // The delete runs when the second entry passed the limit too.
+        let later = scan + Duration::from_secs(1_200);
+        let limit = Limit {
+            age: hour,
+            at: Some(scan),
+        };
+        let (items, stayed) = pick(rule, &asked, &scanned, later, limit);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].paths, [Path::new("/a/600")]);
+        assert!(stayed.is_empty(), "{stayed:?}");
+    }
+
+    #[test]
+    fn a_tick_does_not_pass_to_entries_that_the_slider_adds() {
+        let rule = rules::rule("temp-files").unwrap();
+        let now = SystemTime::now();
+        let scanned = entries(now, &[600, 50]);
+        let list =
+            |minutes: u64| rule.listed(&scanned, now, Some(Duration::from_secs(minutes * 60)));
+        let (hour, half) = (list(60), list(30));
+        assert_eq!(hour[0].id, half[0].id);
+        let mut ticks = BTreeMap::from([(hour[0].id.clone(), true)]);
+        forget_grown(&mut ticks, &hour, &hour);
+        assert_eq!(ticks.len(), 1);
+        forget_grown(&mut ticks, &hour, &half);
+        assert!(ticks.is_empty());
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use cranpose::prelude::*;
 use cranpose_core::{LaunchedEffect, remember};
@@ -14,12 +14,13 @@ use cranpose_coroflow::{Handle, StateFlowCollect, rememberHandle};
 use cranpose_liquid::prelude::*;
 use cranpose_ui::widgets::{FlowRow, FlowSpec, Icon};
 
+use crate::age;
 use crate::fsutil::{ago, bytes, tilde};
 use crate::history::Sample;
 use crate::icons;
-use crate::model::{Category, Item};
+use crate::model::{Category, Item, Line};
 use crate::patch;
-use crate::rules::{self, Rule};
+use crate::rules::{self, Keeps, Rule};
 use crate::store::{AppState, Done, Running, Step, Store};
 
 const ACCENT: Color = Color::from_rgb_u8(255, 107, 53);
@@ -43,6 +44,7 @@ fn tint(category: Category) -> Color {
         Category::Android => Color::from_rgb_u8(61, 220, 132),
         Category::Toolchains => Color::from_rgb_u8(255, 69, 58),
         Category::Browsers => Color::from_rgb_u8(255, 55, 95),
+        Category::Files => Color::from_rgb_u8(172, 142, 104),
     }
 }
 
@@ -97,14 +99,16 @@ fn Screen() {
                         move || {
                             Header(store, Rc::clone(&state));
                             Stats(Rc::clone(&state));
+                            AgePanel(store, state.age());
                             Filters(filter, Rc::clone(&state));
                             for rule in rules::active() {
                                 if filter.get().is_some_and(|only| only != rule.category) {
                                     continue;
                                 }
                                 let found = state.found.get(rule.id);
-                                let empty =
-                                    found.is_some_and(|found| found.done && found.items.is_empty());
+                                let empty = found.is_some_and(|found| {
+                                    found.done && found.items.is_empty() && found.told.is_empty()
+                                });
                                 let shown = state.done.contains_key(rule.id)
                                     || state.nuking() == Some(rule.id);
                                 if empty && !shown && filter.get().is_none() {
@@ -298,6 +302,7 @@ fn StatusBar(store: Handle<Arc<Store>>, state: Rc<AppState>) {
 fn Header(store: Handle<Arc<Store>>, state: Rc<AppState>) {
     let colors = liquid_colors();
     let scanning = state.scanning;
+    let walking = !state.walking.is_empty();
     let scanned_at = state.scanned_at;
     Row(
         Modifier::empty().fill_max_width(),
@@ -326,6 +331,7 @@ fn Header(store: Handle<Arc<Store>>, state: Rc<AppState>) {
                     );
                     let line = match (scanning, scanned_at) {
                         (true, _) => "Scanning the disk…".to_owned(),
+                        (false, Some(_)) if walking => "Looking for big files…".to_owned(),
                         (false, Some(at)) => {
                             format!("Last scan {}", ago(SystemTime::now(), at))
                         }
@@ -338,7 +344,7 @@ fn Header(store: Handle<Arc<Store>>, state: Rc<AppState>) {
                     );
                 },
             );
-            if scanning {
+            if scanning || walking {
                 LiquidActivityIndicator(
                     Modifier::empty(),
                     LiquidActivityIndicatorSize::Medium,
@@ -407,6 +413,122 @@ fn Stats(state: Rc<AppState>) {
             );
         },
     );
+}
+
+// The slider that says how long something must be untouched to count as old.
+#[composable]
+fn AgePanel(store: Handle<Arc<Store>>, age: Option<Duration>) {
+    let colors = liquid_colors();
+    // The thumb follows the pointer between the stops.
+    let place = rememberMutableStateOf(move || age::position(age.unwrap_or(START)));
+    Card(Modifier::empty().fill_max_width(), move || {
+        Column(
+            Modifier::empty().fill_max_width().padding(18.0),
+            ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(10.0)),
+            move || {
+                let (title, text) = match age {
+                    Some(age) => (
+                        format!("Old means untouched for {}", age::words(age)),
+                        "This limit holds for checkouts, agent folders, temporary files and big \
+                         files. Builds and caches keep their own limits.",
+                    ),
+                    None => (
+                        "Each card has its own age limit".to_owned(),
+                        "Move the slider to set how long checkouts, agent folders, temporary \
+                         files and big files must be untouched to count as old.",
+                    ),
+                };
+                Row(
+                    Modifier::empty().fill_max_width(),
+                    RowSpec::default()
+                        .vertical_alignment(VerticalAlignment::CenterVertically)
+                        .horizontal_arrangement(LinearArrangement::SpacedBy(14.0)),
+                    move || {
+                        Badge(icons::HISTORY, ACCENT, 44.0);
+                        let title = title.clone();
+                        Column(
+                            Modifier::empty().weight(1.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::SpacedBy(3.0)),
+                            move || {
+                                Text(
+                                    title.clone(),
+                                    Modifier::empty(),
+                                    colored(&liquid_typography().headline, colors.label),
+                                );
+                                Text(
+                                    text,
+                                    Modifier::empty(),
+                                    colored(&liquid_typography().footnote, colors.secondary_label),
+                                );
+                            },
+                        );
+                        if age.is_some() {
+                            TextAction("Use own limits", move || {
+                                place.set(age::position(START));
+                                store.get().set_age(None);
+                            });
+                        }
+                    },
+                );
+                LiquidSlider(
+                    Modifier::empty().fill_max_width(),
+                    place.get(),
+                    move |position| {
+                        place.set(position);
+                        store.get().set_age(Some(age::at(position)));
+                    },
+                );
+                AgeMarks();
+            },
+        );
+    });
+}
+
+// The place of the slider while each card has its own limit: that of the
+// checkouts.
+const START: Duration = Duration::from_secs(8 * 3_600);
+// The width of the thumb of the slider. Its center is at a mark.
+const THUMB: f32 = 37.0;
+const MARK: f32 = 64.0;
+
+// The times under the slider, each at its place on the logarithmic scale.
+#[composable]
+fn AgeMarks() {
+    BoxWithConstraints(Modifier::empty().fill_max_width(), |scope| {
+        let width = scope.constraints().max_width;
+        Box(
+            Modifier::empty().fill_max_width().height(16.0),
+            BoxSpec::default(),
+            move || {
+                for (age, text) in age::MARKS {
+                    let place = age::position(age);
+                    let center = THUMB / 2.0 + (width - THUMB) * place;
+                    let alignment = match place {
+                        0.0 => Alignment::CENTER_START,
+                        1.0 => Alignment::CENTER_END,
+                        _ => Alignment::CENTER,
+                    };
+                    Box(
+                        Modifier::empty()
+                            .size_points(MARK, 16.0)
+                            .offset((center - MARK / 2.0).clamp(0.0, width - MARK), 0.0),
+                        BoxSpec::default().content_alignment(alignment),
+                        move || {
+                            Text(
+                                text,
+                                Modifier::empty(),
+                                colored(
+                                    &liquid_typography().caption1,
+                                    liquid_colors().tertiary_label,
+                                ),
+                            );
+                        },
+                    );
+                }
+            },
+        );
+    });
 }
 
 #[composable]
@@ -531,6 +653,8 @@ fn RuleCard(
         .last()
         .copied()
         .zip(history.left.last().copied());
+    let told = found.told;
+    let age = state.age();
     let items = Rc::new(found.items);
     let ticked: Rc<Vec<bool>> = Rc::new(items.iter().map(|item| state.ticked(item)).collect());
     let running = state
@@ -544,11 +668,13 @@ fn RuleCard(
         let scans = scans.clone();
         let running = running.clone();
         let done = done.clone();
+        let told = told.clone();
         Column(
             Modifier::empty().fill_max_width().padding(18.0),
             ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(12.0)),
             move || {
-                RuleHeader(rule, color, scans.clone(), summary, confirm);
+                RuleHeader(rule, color, scans.clone(), summary, age, confirm);
+                Told(told.clone());
                 if let Some(running) = running.clone() {
                     CardProgress(running);
                 } else if summary.waiting {
@@ -565,7 +691,10 @@ fn RuleCard(
                     DoneLines(done);
                 }
                 if let Some((last, left)) = last_nuke {
-                    CameBack(last, left, summary.total);
+                    // Under another limit the list has other items, so its
+                    // size tells no growth.
+                    let same = age.is_none() || !matches!(rule.keeps, Keeps::Young(_));
+                    CameBack(last, left, same.then_some(summary.total));
                 }
                 if !items.is_empty() {
                     Disclosure(store, rule, open, expanded, items.len());
@@ -597,6 +726,7 @@ fn RuleHeader(
     color: Color,
     scans: Vec<u64>,
     summary: Summary,
+    age: Option<Duration>,
     confirm: MutableState<Option<&'static str>>,
 ) {
     Row(
@@ -606,7 +736,7 @@ fn RuleHeader(
             .horizontal_arrangement(LinearArrangement::SpacedBy(14.0)),
         move || {
             Badge(rule.icon, color, 44.0);
-            RuleTitle(rule);
+            RuleTitle(rule, age);
             Sparkline(scans.clone(), color);
             RuleSize(summary);
             if summary.nuking {
@@ -634,6 +764,21 @@ fn RuleHeader(
             }
         },
     );
+}
+
+// What the rule says about the disks and folders that it read.
+#[composable]
+fn Told(told: Vec<Line>) {
+    for line in &told {
+        Text(
+            line.text.clone(),
+            Modifier::empty(),
+            colored(
+                &liquid_typography().footnote,
+                liquid_colors().secondary_label,
+            ),
+        );
+    }
 }
 
 // The step of the delete of this card and its bar.
@@ -723,7 +868,7 @@ fn DoneLines(done: Done) {
 }
 
 #[composable]
-fn RuleTitle(rule: &'static Rule) {
+fn RuleTitle(rule: &'static Rule, age: Option<Duration>) {
     Column(
         Modifier::empty().weight(1.0),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(3.0)),
@@ -739,6 +884,16 @@ fn RuleTitle(rule: &'static Rule) {
                 Modifier::empty(),
                 colored(&liquid_typography().footnote, colors.secondary_label),
             );
+            if let Keeps::Young(own) = rule.keeps {
+                Text(
+                    format!(
+                        "Old here: untouched for {}.",
+                        age::words(age.unwrap_or(own))
+                    ),
+                    Modifier::empty(),
+                    colored(&liquid_typography().footnote, colors.secondary_label),
+                );
+            }
         },
     );
 }
@@ -778,7 +933,7 @@ fn RuleSize(summary: Summary) {
 }
 
 #[composable]
-fn CameBack(last: Sample, left: Sample, now_bytes: u64) {
+fn CameBack(last: Sample, left: Sample, now_bytes: Option<u64>) {
     Row(
         Modifier::empty().fill_max_width(),
         RowSpec::default()
@@ -787,13 +942,18 @@ fn CameBack(last: Sample, left: Sample, now_bytes: u64) {
         move || {
             let colors = liquid_colors();
             Icon(icons::HISTORY, None, 16.0, colors.secondary_label);
-            let when = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(last.at);
+            let when = SystemTime::UNIX_EPOCH + Duration::from_secs(last.at);
+            let growth = now_bytes.map_or(String::new(), |now| {
+                format!(
+                    " It grew by {} since then.",
+                    bytes(now.saturating_sub(left.bytes))
+                )
+            });
             Text(
                 format!(
-                    "Deleted {} {}. It grew by {} since then.",
+                    "Deleted {} {}.{growth}",
                     bytes(last.bytes),
                     ago(SystemTime::now(), when),
-                    bytes(now_bytes.saturating_sub(left.bytes))
                 ),
                 Modifier::empty(),
                 colored(&liquid_typography().caption1, colors.secondary_label),
@@ -808,12 +968,18 @@ fn ItemList(store: Handle<Arc<Store>>, items: Rc<Vec<Item>>, ticked: Rc<Vec<bool
         Modifier::empty().fill_max_width(),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(4.0)),
         move || {
-            for (item, ticked) in items.iter().zip(ticked.iter()).take(SHOWN_ITEMS) {
-                ItemRow(store, item.clone(), *ticked, color);
+            // An item with a tick always has a row, so the person sees what goes.
+            let mut hidden = 0;
+            for (index, (item, ticked)) in items.iter().zip(ticked.iter()).enumerate() {
+                if index < SHOWN_ITEMS || (*ticked && item.optional) {
+                    ItemRow(store, item.clone(), *ticked, color);
+                } else {
+                    hidden += 1;
+                }
             }
-            if items.len() > SHOWN_ITEMS {
+            if hidden > 0 {
                 Text(
-                    format!("{} more items are not shown.", items.len() - SHOWN_ITEMS),
+                    format!("{hidden} smaller items are not shown."),
                     Modifier::empty().padding(8.0),
                     colored(
                         &liquid_typography().caption1,
@@ -925,7 +1091,9 @@ fn Disclosure(
                 colored(&liquid_typography().subheadline, colors.accent),
             );
             if expanded {
-                TextAction("Tick all", move || store.get().tick_all(rule.id, true));
+                if !rule.files() {
+                    TextAction("Tick all", move || store.get().tick_all(rule.id, true));
+                }
                 TextAction("Untick all", move || store.get().tick_all(rule.id, false));
             }
         },
@@ -1126,6 +1294,9 @@ fn ConfirmNuke(
     );
 }
 
+// The files that the question names.
+const NAMED: usize = 5;
+
 #[derive(Clone, Default)]
 struct Question {
     rule: &'static str,
@@ -1135,7 +1306,8 @@ struct Question {
 
 impl Question {
     fn new(rule: &'static Rule, state: &AppState) -> Self {
-        let count = state.chosen(rule.id).len();
+        let chosen = state.chosen(rule.id);
+        let count = chosen.len();
         let size = bytes(state.chosen_bytes(rule.id));
         let saves = state
             .chosen(rule.id)
@@ -1153,13 +1325,32 @@ impl Question {
                 patch::FOLDER
             ),
         };
+        let text = if rule.files() {
+            // The person sees once more which files go.
+            let names: Vec<&str> = chosen
+                .iter()
+                .take(NAMED)
+                .map(|item| item.label.as_str())
+                .collect();
+            let more = match count.saturating_sub(NAMED) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            format!(
+                "This deletes {size} for good, without the Trash: {}{more}. Each file can be the \
+                 only copy.",
+                names.join(", ")
+            )
+        } else {
+            format!(
+                "This deletes {size} for good, without the Trash.{patches} {}",
+                rule.about
+            )
+        };
         Self {
             rule: rule.id,
             title: format!("Delete {} from {}?", items_text(count), rule.title),
-            text: format!(
-                "This deletes {size} for good, without the Trash.{patches} {}",
-                rule.about
-            ),
+            text,
         }
     }
 }

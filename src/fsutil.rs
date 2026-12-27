@@ -233,6 +233,15 @@ fn private_bytes(path: &Path) -> Option<u64> {
     u64::try_from(private).ok()
 }
 
+/// Whether the person may add and delete entries in the folder `path`.
+pub fn writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| {
+        // SAFETY: `path` is a valid C string.
+        unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+    })
+}
+
 /// Whether another disk is mounted at the folder `path` with `meta`.
 pub fn is_mount(path: &Path, meta: &fs::Metadata) -> bool {
     path.parent()
@@ -317,7 +326,8 @@ pub fn output(program: &str, args: &[&str]) -> Option<String> {
 /// its files. An app can hold a file open for days. `lsof` fails for the
 /// processes of other users and still tells the rest. The programs that
 /// Cransweep runs are left out: its other rules ask git about the same
-/// folders at this moment. So are the programs that watch checkouts.
+/// folders at this moment. So are the programs that watch checkouts. `-b`
+/// keeps `lsof` from calls that wait for a network share without an answer.
 pub fn open_files(processes: &[Process]) -> String {
     let monitors: &HashSet<String> = &processes
         .iter()
@@ -325,7 +335,10 @@ pub fn open_files(processes: &[Process]) -> String {
         .map(|process| format!("p{}", process.pid))
         .collect();
     Command::new("lsof")
-        .args(["-w", "-n", "-P", "-F", "cnR"])
+        .args(["-b", "-w", "-n", "-P", "-F", "cnR"])
+        // An app opened from Finder has no language. `lsof` then writes the
+        // letters outside ASCII as codes, and no path matches.
+        .env("LC_ALL", "en_US.UTF-8")
         .output()
         .map(|result| {
             without_helpers(
@@ -451,17 +464,23 @@ fn elapsed_seconds(text: &str) -> Option<u64> {
     Some(days * 86_400 + seconds)
 }
 
-/// The size of the volume that holds the home folder and its free bytes.
+/// The size of a volume and its free bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Disk {
     pub total: u64,
     pub free: u64,
 }
 
+/// The volume that holds the home folder.
 pub fn disk() -> Disk {
+    disk_of(&home())
+}
+
+/// The size of the volume that holds `path` and its free bytes.
+pub fn disk_of(path: &Path) -> Disk {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = CString::new(home().as_os_str().as_bytes()) else {
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
         return Disk::default();
     };
     let mut stats = std::mem::MaybeUninit::<libc::statfs>::zeroed();
@@ -537,7 +556,9 @@ pub fn ago(now: SystemTime, time: SystemTime) -> String {
         0..60 => "just now".to_owned(),
         60..3_600 => format!("{} min ago", seconds / 60),
         3_600..86_400 => format!("{} h ago", seconds / 3_600),
-        _ => format!("{} d ago", seconds / 86_400),
+        86_400..5_184_000 => format!("{} d ago", seconds / 86_400),
+        5_184_000..63_072_000 => format!("{} months ago", seconds / 2_592_000),
+        _ => format!("{} years ago", seconds / 31_536_000),
     }
 }
 

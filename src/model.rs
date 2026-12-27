@@ -1,5 +1,7 @@
 //! The things Cransweep finds and the ways it deletes them.
 
+use std::fs::Metadata;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -15,10 +17,11 @@ pub enum Category {
     Android,
     Toolchains,
     Browsers,
+    Files,
 }
 
 impl Category {
-    pub const ALL: [Category; 9] = [
+    pub const ALL: [Category; 10] = [
         Category::Builds,
         Category::Checkouts,
         Category::Caches,
@@ -28,6 +31,7 @@ impl Category {
         Category::Android,
         Category::Toolchains,
         Category::Browsers,
+        Category::Files,
     ];
 
     pub fn title(self) -> &'static str {
@@ -41,6 +45,47 @@ impl Category {
             Category::Android => "Android",
             Category::Toolchains => "Toolchains",
             Category::Browsers => "Browsers",
+            Category::Files => "Big files",
+        }
+    }
+}
+
+/// What tells a file from another one at the same path, such as the file of a
+/// second disk with the same name, and from a later version of itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    pub fn of(meta: &Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            length: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+/// A line on a card about what the rule read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub text: String,
+    /// The disk whose free space the line tells.
+    pub space_of: Option<PathBuf>,
+}
+
+impl From<String> for Line {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            space_of: None,
         }
     }
 }
@@ -59,6 +104,9 @@ pub enum Action {
     /// copy of the project in `kept`. The delete asks git once more whether
     /// work would be lost.
     RemoveClone { path: PathBuf, kept: PathBuf },
+    /// Deletes one file of the person when it is still the one that the scan
+    /// saw. A locked file stays.
+    RemoveFile { path: PathBuf, seen: Stamp },
     /// Runs a program with its arguments: the tool that owns the data
     /// deletes it, so its own records stay right.
     Run(Vec<String>),
@@ -86,6 +134,9 @@ pub struct Item {
     /// The item holds work without a copy, and its note says which. The
     /// delete saves that work as patches first.
     pub saves: bool,
+    /// The item has a row only when it is old: a big file or an entry of a
+    /// temporary folder. Another item shows while it is young and stays.
+    pub loose: bool,
     pub action: Action,
 }
 
@@ -93,9 +144,9 @@ impl Item {
     pub fn new(rule: &str, key: &str, label: impl Into<String>, action: Action) -> Self {
         let paths = match &action {
             Action::Remove(paths) => paths.clone(),
-            Action::RemoveWorktree { path } | Action::RemoveClone { path, .. } => {
-                vec![path.clone()]
-            }
+            Action::RemoveWorktree { path }
+            | Action::RemoveClone { path, .. }
+            | Action::RemoveFile { path, .. } => vec![path.clone()],
             Action::Run(_) => Vec::new(),
         };
         let detail = paths
@@ -113,6 +164,7 @@ impl Item {
             note: None,
             optional: false,
             saves: false,
+            loose: false,
             action,
         }
     }
