@@ -20,6 +20,7 @@ pub struct Env {
     pub now: SystemTime,
     pub processes: Vec<Process>,
     tree: OnceLock<Tree>,
+    open_files: OnceLock<String>,
 }
 
 impl Env {
@@ -30,7 +31,14 @@ impl Env {
             now,
             processes: fsutil::processes(now),
             tree: OnceLock::new(),
+            open_files: OnceLock::new(),
         }
+    }
+
+    // The list of open files. The first rule that asks runs `lsof`.
+    fn open_files(&self) -> &str {
+        self.open_files
+            .get_or_init(|| fsutil::open_files(&self.processes))
     }
 
     // The projects under home. The first rule that asks walks the folders.
@@ -99,10 +107,31 @@ impl Env {
             .map(|process| format!("{} uses it", process.program()))
     }
 
+    // The program that has something in `dir` open. The folder `dir` itself
+    // does not count: Antigravity watches the folders of all its old tasks.
+    fn holds_open(&self, dir: &Path) -> Option<String> {
+        if self.open_files().is_empty() {
+            return Some("the list of open files is not known".to_owned());
+        }
+        let below = format!("{}/", dir.to_string_lossy());
+        let mut program = "";
+        for line in self.open_files().lines() {
+            if let Some(name) = line.strip_prefix('c') {
+                program = name;
+            } else if line
+                .strip_prefix('n')
+                .is_some_and(|path| path.starts_with(&below))
+            {
+                return Some(format!("{program} uses it"));
+            }
+        }
+        None
+    }
+
     // The entries of `root` that a process works in or names, or that are in
-    // `open`, the list of open files, each with the program. One pass over
-    // both lists serves thousands of entries.
-    fn used_entries(&self, open: &str, root: &Path) -> HashMap<String, String> {
+    // the list of open files, each with the program. One pass over both lists
+    // serves thousands of entries.
+    fn used_entries(&self, root: &Path) -> HashMap<String, String> {
         let root = root.to_string_lossy();
         // macOS reaches its temporary folders by two paths.
         let short = root.strip_prefix("/private").unwrap_or(&root);
@@ -131,7 +160,7 @@ impl Env {
             }
         }
         let mut program = "";
-        for line in open.lines() {
+        for line in self.open_files().lines() {
             if let Some(name) = line.strip_prefix('c') {
                 program = name;
             } else if let Some((_, rest)) = line
@@ -238,8 +267,9 @@ pub const RULES: &[Rule] = &[
         icon: icons::COPY,
         about: "Second clones of a repository that has another clone on this Mac. One stays \
                 when it has uncommitted files, stashes or commits that the server did not \
-                have at the last fetch. None has a tick, so pick the ones you no longer need.",
-        fresh_for: Some(Duration::from_secs(24 * 3_600)),
+                have at the last fetch, or when it changed in the last 8 hours. None has a \
+                tick, so pick the ones you no longer need.",
+        fresh_for: Some(Duration::from_secs(8 * 3_600)),
         min_bytes: 0,
         asks_git: true,
         find: clones,
@@ -251,9 +281,9 @@ pub const RULES: &[Rule] = &[
         icon: icons::COPY,
         about: "Projects outside git where half of the files or more are the same as in another \
                 folder, such as the source that a test run copied. The clone stays. Without a \
-                clone the newest copy stays. None has a tick, so pick the ones you no longer \
-                need.",
-        fresh_for: Some(Duration::from_secs(24 * 3_600)),
+                clone the newest copy stays. A copy also stays for 8 hours after its last \
+                change. None has a tick, so pick the ones you no longer need.",
+        fresh_for: Some(Duration::from_secs(8 * 3_600)),
         min_bytes: 20 * MB,
         asks_git: true,
         find: repeats::copies,
@@ -277,9 +307,10 @@ pub const RULES: &[Rule] = &[
         title: "Agent scratch folders",
         category: Category::Agents,
         icon: icons::AGENT,
-        about: "Temporary files that Claude Code sessions leave in /private/tmp. A folder \
-                stays for a day after its last change. It also stays while a checkout in it \
-                has work that is not saved.",
+        about: "Temporary files that Claude Code sessions leave in /private/tmp and the \
+                scratch folders of Antigravity tasks. A folder stays for a day after its last \
+                change. It also stays while a checkout in it has work that is not saved. \
+                macOS never cleans the folders of Antigravity, so they have no tick.",
         fresh_for: Some(Duration::from_secs(24 * 3_600)),
         min_bytes: MB,
         asks_git: true,
@@ -948,24 +979,73 @@ fn codex_worktrees(env: &Env) -> Vec<Item> {
 }
 
 fn agent_scratch(env: &Env) -> Vec<Item> {
-    scratch_folders(env, &fsutil::claude_scratch())
+    let root = fsutil::claude_scratch();
+    let mut found = scratch_folders(env, &root);
+    found.extend(shared_scratch(env, &root));
+    found.extend(antigravity_scratch(env));
+    found
+}
+
+// The entries of `root` outside its session folders. Agents chose their
+// names, so several sessions can use one.
+fn shared_scratch(env: &Env, root: &Path) -> Vec<Item> {
+    old_temp_entries(
+        env,
+        "agent-scratch",
+        root,
+        "scratch folder of Claude Code",
+        &|entry| fsutil::holds_sessions(&name(entry), &env.home),
+    )
+}
+
+// The scratch folder of each Antigravity task, `brain/<task>/scratch`. The
+// chat, the plans and the pictures of a task are beside it and have no rule.
+fn antigravity_scratch(env: &Env) -> Vec<Item> {
+    subdirs(&env.path(".gemini"))
+        .into_iter()
+        .map(|app| app.join("brain"))
+        .filter(|brain| brain.is_dir())
+        .flat_map(|brain| subdirs(&brain))
+        .map(|task| (short_id(&name(&task)).to_owned(), task.join("scratch")))
+        .filter(|(_, scratch)| scratch.is_dir())
+        .map(|(task, scratch)| {
+            Item::new(
+                "agent-scratch",
+                &scratch.to_string_lossy(),
+                format!("Antigravity task  {task}"),
+                Action::RemoveWorktree {
+                    path: scratch.clone(),
+                },
+            )
+            .busy(env.used_by(&scratch))
+            .busy(env.holds_open(&scratch))
+            .optional(true)
+            .with_note(
+                "The chat of the task stays. This folder can hold the only copy of scripts, \
+                 recordings and results.",
+            )
+        })
+        .collect()
 }
 
 // The session folders under `root`: `<project path with dashes>/<session>`,
-// and `<user>/<session>` or `s/<session>`. Other folders there have names
-// that agents chose, which other sessions can share.
+// and `<user>/<session>` or `s/<session>`.
 fn scratch_folders(env: &Env, root: &Path) -> Vec<Item> {
     let sessions: Vec<(String, PathBuf)> = subdirs(root)
         .into_iter()
         .filter_map(|group| {
-            let project = match name(&group).as_str() {
-                group if group == "s" || group == name(&env.home) => "Claude session".to_owned(),
-                project if project.starts_with('-') => project
+            let entry = name(&group);
+            if !fsutil::holds_sessions(&entry, &env.home) {
+                return None;
+            }
+            let project = if entry.starts_with('-') {
+                entry
                     .rsplit_once("-projects-")
-                    .map_or(project, |(_, last)| last)
+                    .map_or(entry.as_str(), |(_, last)| last)
                     .trim_start_matches('-')
-                    .to_owned(),
-                _ => return None,
+                    .to_owned()
+            } else {
+                "Claude session".to_owned()
             };
             Some((project, group))
         })
@@ -993,47 +1073,55 @@ fn scratch_folders(env: &Env, root: &Path) -> Vec<Item> {
 const TEMP_KEEPS: Duration = Duration::from_secs(24 * 3_600);
 // An entry this large gets a row of its own.
 const LARGE_TEMP: u64 = 50 * MB;
+// This many entries with one name and other random endings get one row.
+const FAMILY: usize = 10;
 
 fn temp_files(env: &Env) -> Vec<Item> {
-    // An app can hold a file open for days. The names of its open files start
-    // with "n", and the name of the program before them with "c". `lsof` fails
-    // for the processes of other users and still tells the rest.
-    let open = std::process::Command::new("lsof")
-        .args(["-w", "-n", "-P", "-F", "cn"])
-        .output()
-        .map(|result| String::from_utf8_lossy(&result.stdout).into_owned())
-        .unwrap_or_default();
-    // Without both lists nothing is known to be free.
-    if open.is_empty() || env.processes.is_empty() {
-        return Vec::new();
-    }
+    const RULE: &str = "temp-files";
     let own = output("getconf", &["DARWIN_USER_TEMP_DIR"]).map(|path| {
         let path = PathBuf::from(path.trim());
         path.canonicalize().unwrap_or(path)
     });
     let mut found = Vec::new();
     if let Some(own) = own {
-        found.extend(old_temp_entries(env, &open, &own, "temporary folder"));
+        found.extend(old_temp_entries(
+            env,
+            RULE,
+            &own,
+            "temporary folder",
+            &|_| false,
+        ));
     }
-    let shared = Path::new(fsutil::SHARED_TEMP);
+    let agents = fsutil::claude_scratch();
     found.extend(old_temp_entries(
         env,
-        &open,
-        shared,
+        RULE,
+        Path::new(fsutil::SHARED_TEMP),
         "shared temporary folder",
+        &|entry| entry == agents,
     ));
     found
 }
 
 // The entries of the temporary folder `root` that nothing changed or used in
-// the last day: large ones and those with a checkout one by one, the rest in
-// one item.
-fn old_temp_entries(env: &Env, open: &str, root: &Path, title: &str) -> Vec<Item> {
+// the last day, as items of `rule`: families of ten or more in one item each,
+// large ones and those with a checkout one by one, the rest in one item.
+// `not_mine` tells the entries that something else covers.
+fn old_temp_entries(
+    env: &Env,
+    rule: &str,
+    root: &Path,
+    title: &str,
+    not_mine: &dyn Fn(&Path) -> bool,
+) -> Vec<Item> {
     use std::os::unix::fs::MetadataExt;
+    // Without both lists nothing is known to be free.
+    if env.open_files().is_empty() || env.processes.is_empty() {
+        return Vec::new();
+    }
     let Ok(home) = fs::metadata(&env.home) else {
         return Vec::new();
     };
-    let agents = fsutil::claude_scratch();
     let entries: Vec<PathBuf> = fs::read_dir(root)
         .into_iter()
         .flatten()
@@ -1049,12 +1137,13 @@ fn old_temp_entries(env: &Env, open: &str, root: &Path, title: &str) -> Vec<Item
             })
         })
         .map(|entry| entry.path())
-        .filter(|path| *path != agents)
+        .filter(|path| !not_mine(path))
         .collect();
-    let used = env.used_entries(open, root);
+    let used = env.used_entries(root);
     let sizes = fsutil::parallel(&entries, |entry| fsutil::measure(entry));
     let mut found = Vec::new();
-    let mut small = Vec::new();
+    let mut single = Vec::new();
+    let mut families: BTreeMap<(String, usize), Vec<(PathBuf, u64)>> = BTreeMap::new();
     for (entry, size) in entries.into_iter().zip(sizes) {
         let old = size
             .newest
@@ -1063,38 +1152,79 @@ fn old_temp_entries(env: &Env, open: &str, root: &Path, title: &str) -> Vec<Item
         if !old || size.socket || nuke::guard(&entry).is_err() {
             continue;
         }
-        let user = used.get(&name(&entry));
-        if size.bytes < LARGE_TEMP && size.repositories.is_empty() {
-            if user.is_none() && size.bytes > 0 {
-                small.push(entry);
+        let entry_name = name(&entry);
+        let user = used.get(&entry_name);
+        if !size.repositories.is_empty() || (user.is_some() && size.bytes >= LARGE_TEMP) {
+            found.push(
+                temp_entry(rule, entry).busy(user.map(|program| format!("{program} uses it"))),
+            );
+        } else if user.is_none() && size.bytes > 0 {
+            match family(&entry_name) {
+                Some((stem, length)) => families
+                    .entry((stem.to_owned(), length))
+                    .or_default()
+                    .push((entry, size.bytes)),
+                None => single.push((entry, size.bytes)),
             }
+        }
+    }
+    for ((stem, length), members) in families {
+        let bytes: u64 = members.iter().map(|(_, bytes)| bytes).sum();
+        if members.len() < FAMILY || bytes < LARGE_TEMP {
+            single.extend(members);
             continue;
         }
+        let label = format!("{} entries whose names start with {stem}", members.len());
+        let paths = members.into_iter().map(|(entry, _)| entry).collect();
         found.push(
             Item::new(
-                "temp-files",
-                &entry.to_string_lossy(),
-                name(&entry),
-                Action::RemoveWorktree {
-                    path: entry.clone(),
-                },
-            )
-            .busy(user.map(|program| format!("{program} uses it"))),
-        );
-    }
-    if !small.is_empty() {
-        let label = format!("{} smaller entries of the {title}", small.len());
-        found.push(
-            Item::new(
-                "temp-files",
-                &root.to_string_lossy(),
+                rule,
+                // Names with endings of another length are a family of their own.
+                &root.join(format!("{stem}{length}")).to_string_lossy(),
                 label,
-                Action::Remove(small),
+                Action::Remove(paths),
             )
             .with_detail(tilde(root)),
         );
     }
+    let mut small = Vec::new();
+    for (entry, bytes) in single {
+        if bytes < LARGE_TEMP {
+            small.push(entry);
+        } else {
+            found.push(temp_entry(rule, entry));
+        }
+    }
+    if !small.is_empty() {
+        let label = format!("{} smaller entries of the {title}", small.len());
+        found.push(
+            Item::new(rule, &root.to_string_lossy(), label, Action::Remove(small))
+                .with_detail(tilde(root)),
+        );
+    }
     found
+}
+
+fn temp_entry(rule: &str, entry: PathBuf) -> Item {
+    Item::new(
+        rule,
+        &entry.to_string_lossy(),
+        name(&entry),
+        Action::RemoveWorktree {
+            path: entry.clone(),
+        },
+    )
+}
+
+// The name of a temporary entry without its random ending, and the length of
+// that ending: `relaunch-` and 6 for `relaunch-LM1JTS`. An ending is random
+// for sure only when many entries have one stem and endings of one length.
+fn family(entry: &str) -> Option<(&str, usize)> {
+    let at = entry.rfind(['-', '.', '_'])? + 1;
+    let ending = &entry[at..];
+    ((6..=12).contains(&ending.len())
+        && ending.chars().all(|letter| letter.is_ascii_alphanumeric()))
+    .then_some((&entry[..at], ending.len()))
 }
 
 // ---- CI ------------------------------------------------------------------
@@ -2399,20 +2529,22 @@ mod tests {
 
         let command = format!("tail -f {}/used/file", root.display());
         let mut env = env(&fixture.root, vec![process(&command, None)]);
-        assert!(old_temp_entries(&env, &open, &root, "folder").is_empty());
+        env.open_files = OnceLock::from(open);
+        let entries = |env: &Env| old_temp_entries(env, "temp-files", &root, "folder", &|_| false);
+        assert!(entries(&env).is_empty());
         env.now = SystemTime::now() + Duration::from_secs(48 * 3_600);
         let rule = Rule {
             min_bytes: 0,
             ..rule("temp-files").unwrap().clone()
         };
-        let mut items = old_temp_entries(&env, &open, &root, "folder");
+        let mut items = entries(&env);
         assert_eq!(items.len(), 3, "{items:#?}");
         let small = by_label(&items, "2 smaller entries of the folder");
         let mut paths = small.paths.clone();
         paths.sort();
         assert_eq!(paths, [root.join("archive.tar"), root.join("old")]);
         assert_eq!(by_label(&items, "large").busy, None);
-        let used = env.used_entries(&open, &root);
+        let used = env.used_entries(&root);
         assert_eq!(used["open app"], "Editor");
         assert_eq!(used["used"], "tail");
         items.retain(|item| item.label == "own");
@@ -2492,11 +2624,14 @@ mod tests {
             now: SystemTime::now(),
             processes,
             tree: OnceLock::new(),
+            // One open file outside the folders of the tests.
+            open_files: OnceLock::from("p1\ncEditor\nn/etc/hosts\n".to_owned()),
         }
     }
 
     fn process(command: &str, folder: Option<&Path>) -> Process {
         Process {
+            pid: 0,
             started: SystemTime::now(),
             command: command.to_owned(),
             folder: folder.map(Path::to_path_buf),
@@ -2506,7 +2641,11 @@ mod tests {
     // The items of a rule two days from now, when the files that a test just
     // wrote are old.
     fn later(id: &str, env: &mut Env) -> Vec<Item> {
-        env.now = SystemTime::now() + Duration::from_secs(48 * 3_600);
+        after(48, id, env)
+    }
+
+    fn after(hours: u64, id: &str, env: &mut Env) -> Vec<Item> {
+        env.now = SystemTime::now() + Duration::from_secs(hours * 3_600);
         crate::store::scan_rule(rule(id).unwrap(), env)
     }
 
@@ -2580,6 +2719,11 @@ mod tests {
                 kept: fixture.repo.clone()
             }
         );
+        // Eight hours without a change make it old.
+        let mut soon = env(&fixture.root, processes.clone());
+        let changed = Some("changed 7 h ago".to_owned());
+        assert_eq!(after(7, "clones", &mut soon)[0].busy, changed);
+        assert_eq!(after(9, "clones", &mut soon)[0].busy, None);
         // A third clone that reads the objects of the copy holds it.
         let shared = fixture.root.join("code/shared");
         checkout::tests::run(
@@ -2644,10 +2788,11 @@ mod tests {
         );
         let note = items[0].note.clone().unwrap();
         assert!(note.contains("1 file differs or is only here"), "{note}");
-        // A copy with a change of today stays.
-        let now = env(home, processes.clone());
-        let items = crate::store::scan_rule(rule("copies").unwrap(), &now);
-        assert!(items[0].busy.as_deref().unwrap().starts_with("changed "));
+        // A copy with a change in the last eight hours stays.
+        let mut soon = env(home, processes.clone());
+        let changed = Some("changed 7 h ago".to_owned());
+        assert_eq!(after(7, "copies", &mut soon)[0].busy, changed);
+        assert_eq!(after(9, "copies", &mut soon)[0].busy, None);
         // So does one with work that git has no copy of.
         let inner = copy.join("vendor/lib");
         fs::create_dir_all(&inner).unwrap();
@@ -2774,6 +2919,94 @@ mod tests {
         assert_eq!(by_label(&items, "Claude session  41").busy, None);
         assert_eq!(by_label(&items, "Claude session  43").busy, None);
         assert_eq!(by_label(&items, "app  0a1b2c3d").busy, None);
+    }
+
+    #[test]
+    fn shared_scratch_goes_after_a_day_and_sessions_stay_out() {
+        let fixture = Fixture::new("rule-shared-scratch");
+        let root = fixture.root.join("scratch");
+        let own = name(&fixture.root);
+        for folder in ["s/41", "-Users-me-projects-app/42", &own, "tabin", "open"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join("film"), vec![1; LARGE_TEMP as usize]).unwrap();
+        }
+        fs::write(root.join("notes.md"), b"x").unwrap();
+        // Browser profiles of a test run, each with a random ending.
+        // Another program gave its profiles longer endings.
+        for number in 0..FAMILY {
+            for ending in ["JTS", "JTSab"] {
+                let profile = root.join(format!("relaunch-LM{number}{ending}"));
+                fs::create_dir_all(&profile).unwrap();
+                fs::write(profile.join("Cache"), vec![1; 6_000_000]).unwrap();
+            }
+        }
+        let mut env = env(&fixture.root, vec![process("zsh", None)]);
+        let open = format!("p7\ncEditor\nn{}/open/film\n", root.display());
+        env.open_files = OnceLock::from(open);
+        assert!(shared_scratch(&env, &root).is_empty());
+        env.now = SystemTime::now() + Duration::from_secs(48 * 3_600);
+        let items = shared_scratch(&env, &root);
+        assert_eq!(items.len(), 5, "{items:#?}");
+        let ids: HashSet<&String> = items.iter().map(|item| &item.id).collect();
+        assert_eq!(ids.len(), items.len(), "{ids:?}");
+        assert!(
+            items
+                .iter()
+                .all(|item| item.id.starts_with("agent-scratch:"))
+        );
+        assert_eq!(by_label(&items, "tabin").busy, None);
+        let open = by_label(&items, "open").busy.as_deref();
+        assert_eq!(open, Some("Editor uses it"));
+        let family = by_label(&items, "10 entries whose names start with relaunch-");
+        assert_eq!(family.paths.len(), FAMILY);
+        assert_eq!((&family.busy, family.optional), (&None, false));
+        let small = by_label(
+            &items,
+            "1 smaller entries of the scratch folder of Claude Code",
+        );
+        assert_eq!(small.paths, [root.join("notes.md")]);
+        // A delete of the free rows leaves the sessions and the used entry.
+        let free: Vec<Item> = items
+            .iter()
+            .filter(|item| item.busy.is_none())
+            .cloned()
+            .collect();
+        let outcome = nuke::nuke(&free, &mut |_| {});
+        assert_eq!((outcome.deleted, outcome.errors), (4, Vec::new()));
+        let (folders, files) = fsutil::entries(&root);
+        let mut left: Vec<String> = folders.iter().map(|folder| name(folder)).collect();
+        left.sort();
+        let mut expected = vec!["-Users-me-projects-app".to_owned(), own, "open".to_owned()];
+        expected.push("s".to_owned());
+        expected.sort();
+        assert_eq!((left, files.len()), (expected, 0));
+    }
+
+    #[test]
+    fn antigravity_scratch_has_no_tick_and_its_chat_no_row() {
+        let fixture = Fixture::new("rule-antigravity");
+        let brain = fixture.root.join(".gemini/antigravity/brain");
+        for task in ["0a1b2c3d-1111", "4e5f6a7b-2222"] {
+            for folder in ["scratch", ".system_generated"] {
+                fs::create_dir_all(brain.join(task).join(folder)).unwrap();
+                fs::write(brain.join(task).join(folder).join("log"), b"x").unwrap();
+            }
+        }
+        fs::create_dir_all(brain.join("no-scratch/.system_generated")).unwrap();
+        let mut env = env(&fixture.root, vec![process("zsh", None)]);
+        // Antigravity keeps the chats of old tasks open and watches their folders.
+        let open = format!(
+            "p7\ncagy\nn{0}/0a1b2c3d-1111/.system_generated/log\nn{0}/0a1b2c3d-1111/scratch\nn{0}/4e5f6a7b-2222/scratch/log\n",
+            brain.display()
+        );
+        env.open_files = OnceLock::from(open);
+        let items = antigravity_scratch(&env);
+        assert_eq!(items.len(), 2, "{items:#?}");
+        let free = by_label(&items, "Antigravity task  0a1b2c3d");
+        assert_eq!(free.paths, [brain.join("0a1b2c3d-1111/scratch")]);
+        assert_eq!((&free.busy, free.optional), (&None, true));
+        let live = by_label(&items, "Antigravity task  4e5f6a7b");
+        assert_eq!(live.busy.as_deref(), Some("agy uses it"));
     }
 
     #[test]
