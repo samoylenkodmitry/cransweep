@@ -13,6 +13,12 @@ use cranpose::{AppLauncher, Robot};
 
 const SCAN_LIMIT: Duration = Duration::from_secs(600);
 
+// The start of the line under the title after a scan.
+fn scanned() -> String {
+    let computer = cransweep::system::COMPUTER;
+    format!("The trash that comes back on this {computer}. Last scan")
+}
+
 fn captures() -> PathBuf {
     std::env::var_os("CRANSWEEP_CAPTURES")
         .map(PathBuf::from)
@@ -44,10 +50,7 @@ fn check(robot: &Robot) -> Result<(), String> {
     let started = Instant::now();
     loop {
         robot.pump_frames(1)?;
-        if robot
-            .find_text_by_prefix("The trash that comes back on this Mac. Last scan")?
-            .is_some()
-        {
+        if robot.find_text_by_prefix(&scanned())?.is_some() {
             break;
         }
         if started.elapsed() > SCAN_LIMIT {

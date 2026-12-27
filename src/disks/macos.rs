@@ -1,25 +1,24 @@
-//! The mounted disks. The kernel lists them from its own memory and asks no
-//! disk and no server. A network share that does not answer can't hold up
-//! this list, and a scan never touches such a share.
+//! The mount table of macOS.
 
+use std::collections::HashSet;
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use crate::fsutil::{self, output};
+use crate::fsutil::output;
 
 /// One line of the mount table.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Mount {
-    pub path: PathBuf,
+struct Mount {
+    path: PathBuf,
     /// The device, such as `/dev/disk6s1`, or the address of a server.
-    pub source: String,
+    source: String,
     /// The type of the file system.
-    pub kind: String,
-    pub local: bool,
-    pub writable: bool,
+    kind: String,
+    local: bool,
+    writable: bool,
     /// Finder shows it.
-    pub visible: bool,
+    visible: bool,
 }
 
 // The file systems of disks, also as the drivers of other makers name them.
@@ -40,7 +39,7 @@ const DISK_KINDS: [&str; 9] = [
 impl Mount {
     /// Whether it is a disk that the person attached: a USB disk, a card or
     /// another volume that Finder shows. The system disk is none.
-    pub fn attached(&self) -> bool {
+    fn attached(&self) -> bool {
         self.local
             && self.writable
             && self.visible
@@ -50,8 +49,7 @@ impl Mount {
     }
 }
 
-/// The mount table.
-pub fn mounts() -> Vec<Mount> {
+fn mounts() -> Vec<Mount> {
     // SAFETY: without a buffer the call only counts the mounts.
     let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     let Ok(count) = usize::try_from(count) else {
@@ -89,11 +87,26 @@ fn read(entry: &libc::statfs) -> Mount {
     }
 }
 
+/// The folders where something is mounted.
+pub fn points() -> HashSet<PathBuf> {
+    mounts().into_iter().map(|mount| mount.path).collect()
+}
+
 /// The attached disks. A disk image is none: its file can be on a share.
-pub fn attached() -> Vec<Mount> {
+pub fn attached() -> Vec<PathBuf> {
+    disks(|_| true)
+}
+
+/// The attached disk that holds `path`, or none.
+pub fn holding(path: &Path) -> Vec<PathBuf> {
+    disks(|disk| path.starts_with(disk))
+}
+
+fn disks(wanted: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     mounts()
         .into_iter()
-        .filter(|mount| mount.attached() && !is_image(&mount.source))
+        .filter(|mount| wanted(&mount.path) && mount.attached() && !is_image(&mount.source))
+        .map(|mount| mount.path)
         .collect()
 }
 
@@ -106,18 +119,6 @@ fn protocol(info: &str) -> Option<&str> {
     info.lines()
         .find_map(|line| line.trim().strip_prefix("Protocol:"))
         .map(str::trim)
-}
-
-/// Whether Time Machine keeps its backups on the disk at `root`.
-pub fn holds_backups(root: &Path) -> bool {
-    let (folders, files) = fsutil::entries(root);
-    files
-        .iter()
-        .any(|file| fsutil::name(file) == "backup_manifest.plist")
-        || folders.iter().any(|folder| {
-            let name = fsutil::name(folder);
-            name == "Backups.backupdb" || name.ends_with(".backupbundle")
-        })
 }
 
 #[cfg(test)]
@@ -182,16 +183,5 @@ mod tests {
         assert_eq!(protocol(usb), Some("USB"));
         assert_eq!(protocol("   Protocol:  Disk Image\n"), Some("Disk Image"));
         assert_eq!(protocol(""), None);
-    }
-
-    #[test]
-    fn a_backup_disk_is_known_by_its_entries() {
-        let root = std::env::temp_dir().join(format!("cransweep-backups-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("2026-11-20-132046.previous")).unwrap();
-        assert!(!holds_backups(&root));
-        std::fs::write(root.join("backup_manifest.plist"), b"x").unwrap();
-        assert!(holds_backups(&root));
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }

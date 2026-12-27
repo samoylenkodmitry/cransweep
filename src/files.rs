@@ -6,18 +6,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::os::darwin::fs::MetadataExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::disks::{self, Mount};
+use crate::disks;
 use crate::fsutil::{self, bytes, name, tilde};
 use crate::model::{Action, Item, Line, Stamp};
 use crate::patch;
 use crate::rules::{self, Env};
+use crate::system;
 
 /// The rules of this module.
 pub const AT_HOME: &str = "big-files";
@@ -38,9 +38,6 @@ pub enum Place {
 // The folders of home that hold the data of apps, that other rules own or
 // that hold the chats of agents and saved work.
 const NOT_AT_HOME: &[&str] = &[
-    "Library",
-    "Applications",
-    ".Trash",
     ".cargo",
     ".rustup",
     ".gradle",
@@ -55,12 +52,11 @@ const NOT_AT_HOME: &[&str] = &[
     ".gemini",
     ".claude",
     "ci-cache",
-    "actions-runner",
     "go",
     patch::FOLDER,
 ];
-// The folders of macOS on a disk that it can start from. Those with a dot
-// belong to macOS on each disk.
+// The folders of macOS and Windows on a disk that they can start from and those
+// of tools that keep backups. Those with a dot belong to the system on each disk.
 const NOT_ON_DISKS: &[&str] = &[
     "System",
     "Library",
@@ -69,8 +65,46 @@ const NOT_ON_DISKS: &[&str] = &[
     "usr",
     "System Volume Information",
     "$RECYCLE.BIN",
+    "$Recycle.Bin",
+    "$WinREAgent",
+    "Config.Msi",
+    "PerfLogs",
+    "Program Files",
+    "Program Files (x86)",
+    "ProgramData",
+    "Recovery",
+    "Windows",
+    "lost+found",
+    "timeshift",
 ];
-const NOT_ANYWHERE: &[&str] = &["node_modules", "site-packages", ".git", ".svn", ".hg"];
+// The other folders of Linux on a disk that it can start from. They have common
+// names, so they count only beside `etc/os-release`.
+const NOT_BESIDE_LINUX: &[&str] = &[
+    "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "opt", "proc", "root", "run", "sbin",
+    "snap", "srv", "sys", "var",
+];
+// The files where a system keeps its memory.
+const MEMORY_FILES: &[&str] = &[
+    "hiberfil.sys",
+    "pagefile.sys",
+    "swapfile.sys",
+    "swapfile",
+    "swap.img",
+];
+// The marks of folders whose files a program manages: a server for photos or
+// documents, Syncthing and Dropbox. The program has a list of the files. When it
+// syncs them, a delete also takes the copies on the other computers.
+const MANAGED: &[&str] = &[".immich", ".ocdata", ".ncdata", "media.lock", ".stfolder"];
+// The last two hold the games of Steam and the disk of Windows programs in Wine.
+const NOT_ANYWHERE: &[&str] = &[
+    "node_modules",
+    "site-packages",
+    ".git",
+    ".svn",
+    ".hg",
+    "steamapps",
+    "drive_c",
+];
 // Folders that Finder shows as one file: apps, libraries of photos and films,
 // projects of editors and the disks of virtual machines. A file that goes
 // from the inside breaks the whole.
@@ -112,16 +146,40 @@ const PACKAGES: &[&str] = &[
     "download",
 ];
 
-/// Whether the folder `child` of `parent` belongs to macOS, to an app or to
+// Whether a program manages the files of the folder that has the entry `child`.
+// `file` tells whether the entry is a file.
+fn managed(child: &str, file: bool) -> bool {
+    let named = |start: &str, end: &str| child.starts_with(start) && child.ends_with(end);
+    MANAGED.contains(&child)
+        // The folder with this name in home holds the settings of Dropbox.
+        || (child == ".dropbox" && file)
+        // The client of Nextcloud or ownCloud.
+        || named(".sync_", ".db")
+        || named("._sync_", ".db")
+        // A Bitcoin node reads each of its block files.
+        || (named("rev", ".dat") && child.len() == "rev00000.dat".len())
+        // One volume of a backup is of no use without the others.
+        || named("duplicity-", ".gpg")
+}
+
+/// Whether the folder `child` of `parent` belongs to the system, to an app or to
 /// another rule, so that nothing in it has a row.
 fn closed(place: Place, root: &Path, parent: &Path, child: &str) -> bool {
     let at_root = parent == root
         && match place {
-            Place::Home => NOT_AT_HOME.contains(&child),
-            Place::Disk => child.starts_with('.') || NOT_ON_DISKS.contains(&child),
+            Place::Home => {
+                NOT_AT_HOME.contains(&child)
+                    || system::holds_app_data(child)
+                    || rules::holds_runners(child)
+            }
+            Place::Disk => {
+                child.starts_with('.')
+                    || NOT_ON_DISKS.contains(&child)
+                    || (NOT_BESIDE_LINUX.contains(&child) && root.join("etc/os-release").exists())
+            }
         };
-    // The library of a user on a disk with another macOS.
-    let of_user = child == "Library"
+    // The data of the apps of a user on a disk with another system.
+    let of_user = matches!(child, "Library" | "AppData")
         && parent
             .parent()
             .is_some_and(|users| name(users) == "Users" && users.parent() == Some(root));
@@ -138,13 +196,21 @@ fn stays_out(place: Place, root: &Path, parent: &Path, child: &str) -> bool {
         || rules::build_kind(parent, child).is_some()
 }
 
+// Whether the file `child` of `parent` holds the memory of the system that starts
+// from the disk at `root`.
+fn is_memory(place: Place, root: &Path, parent: &Path, child: &str) -> bool {
+    place == Place::Disk
+        && parent == root
+        && MEMORY_FILES.contains(&child.to_ascii_lowercase().as_str())
+}
+
 /// Whether a walk could have found the file `path`: it is in the home folder
 /// or on one of `disks`, and no folder on the way stays out or is a link.
-pub fn in_reach(path: &Path, home: &Path, disks: &[Mount]) -> bool {
+pub fn in_reach(path: &Path, home: &Path, disks: &[PathBuf]) -> bool {
     let (place, root) = if path.starts_with(home) {
         (Place::Home, home)
-    } else if let Some(disk) = disks.iter().find(|disk| path.starts_with(&disk.path)) {
-        (Place::Disk, disk.path.as_path())
+    } else if let Some(disk) = disks.iter().find(|disk| path.starts_with(disk)) {
+        (Place::Disk, disk.as_path())
     } else {
         return false;
     };
@@ -159,6 +225,7 @@ pub fn in_reach(path: &Path, home: &Path, disks: &[Mount]) -> bool {
         _ => false,
     };
     straight
+        && !is_memory(place, root, folder, &name(path))
         && folder
             .ancestors()
             .take_while(|folder| *folder != root)
@@ -171,15 +238,15 @@ pub fn in_reach(path: &Path, home: &Path, disks: &[Mount]) -> bool {
 
 /// Whether the walk of one of `disks` could have found the build folder `path`,
 /// and the folder still is one.
-pub fn build_in_reach(path: &Path, home: &Path, disks: &[Mount]) -> bool {
-    let Some(disk) = disks.iter().find(|disk| path.starts_with(&disk.path)) else {
+pub fn build_in_reach(path: &Path, home: &Path, disks: &[PathBuf]) -> bool {
+    let Some(disk) = disks.iter().find(|disk| path.starts_with(disk)) else {
         return false;
     };
     !path.starts_with(home)
         && in_reach(path, home, disks)
         && path
             .parent()
-            .is_some_and(|parent| !closed(Place::Disk, &disk.path, parent, &name(path)))
+            .is_some_and(|parent| !closed(Place::Disk, disk, parent, &name(path)))
         && rules::build_output(path).is_some()
 }
 
@@ -188,8 +255,11 @@ struct Walk {
     files: Vec<(PathBuf, fs::Metadata)>,
     /// The build folders on a disk. Another rule finds those of home.
     builds: Vec<PathBuf>,
-    /// The folders right below the root that macOS does not let Cransweep read.
+    /// The folders right below the root that the system does not let Cransweep
+    /// read.
     refused: Vec<PathBuf>,
+    /// The root, when a program manages all files below it.
+    managed: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -227,7 +297,7 @@ fn walk(place: Place, root: &Path, mounts: &HashSet<PathBuf>, beat: &AtomicU64) 
         }
     };
     let read = || {
-        leave_the_cloud();
+        system::leave_the_cloud();
         while let Some(folder) = next() {
             let listed = list(place, root, &folder, mounts);
             beat.fetch_add(1, Ordering::Relaxed);
@@ -239,8 +309,15 @@ fn walk(place: Place, root: &Path, mounts: &HashSet<PathBuf>, beat: &AtomicU64) 
                     (Listed::default(), refused.then_some(folder))
                 }
             };
-            if !listed.files.is_empty() || !listed.builds.is_empty() || refused.is_some() {
+            if !listed.files.is_empty()
+                || !listed.builds.is_empty()
+                || refused.is_some()
+                || listed.managed
+            {
                 let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
+                if listed.managed {
+                    found.managed = Some(root.to_path_buf());
+                }
                 found.files.extend(listed.files);
                 found.builds.extend(listed.builds);
                 found.refused.extend(refused);
@@ -260,34 +337,14 @@ fn walk(place: Place, root: &Path, mounts: &HashSet<PathBuf>, beat: &AtomicU64) 
     found.into_inner().unwrap_or_else(PoisonError::into_inner)
 }
 
-// iCloud can keep only the name of a folder on this Mac. A read of it then
-// waits for the server. With this policy the read fails at once for the thread
-// that calls it, and the walk goes on.
-fn leave_the_cloud() {
-    // The names in <sys/resource.h>: IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
-    // IOPOL_SCOPE_THREAD and IOPOL_MATERIALIZE_DATALESS_FILES_OFF.
-    const MATERIALIZE: libc::c_int = 3;
-    const THREAD: libc::c_int = 1;
-    const OFF: libc::c_int = 1;
-    unsafe extern "C" {
-        fn setiopolicy_np(
-            kind: libc::c_int,
-            scope: libc::c_int,
-            policy: libc::c_int,
-        ) -> libc::c_int;
-    }
-    // SAFETY: the call takes three numbers and changes only this thread.
-    if unsafe { setiopolicy_np(MATERIALIZE, THREAD, OFF) } != 0 {
-        log::warn!("cransweep: a walk can wait for iCloud");
-    }
-}
-
 #[derive(Default)]
 struct Listed {
     /// The folders to walk.
     children: Vec<PathBuf>,
     files: Vec<(PathBuf, fs::Metadata)>,
     builds: Vec<PathBuf>,
+    /// The folder is the root, and a program manages its files.
+    managed: bool,
 }
 
 // What the walk needs from `folder`.
@@ -314,9 +371,15 @@ fn list(place: Place, root: &Path, folder: &Path, mounts: &HashSet<PathBuf>) -> 
                 ..Listed::default()
             });
         }
+        let child = entry_name.to_string_lossy();
+        if managed(&child, kind.is_file()) {
+            return Ok(Listed {
+                managed: folder == root,
+                ..Listed::default()
+            });
+        }
         if kind.is_dir() {
             let path = entry.path();
-            let child = entry_name.to_string_lossy();
             if mounts.contains(&path) || closed(place, root, folder, &child) {
                 continue;
             }
@@ -328,6 +391,7 @@ fn list(place: Place, root: &Path, folder: &Path, mounts: &HashSet<PathBuf>) -> 
                 listed.children.push(path);
             }
         } else if kind.is_file()
+            && !is_memory(place, root, folder, &child)
             && let Ok(meta) = entry.metadata()
             // The blocks of a file with a second name stay in use.
             && meta.nlink() == 1
@@ -343,6 +407,9 @@ fn list(place: Place, root: &Path, folder: &Path, mounts: &HashSet<PathBuf>) -> 
 pub fn at_home(env: &Env) -> Vec<Item> {
     let walk = walk(Place::Home, &env.home, &env.mounts, &AtomicU64::new(0));
     refused(env, AT_HOME, &walk);
+    if let Some(line) = system::no_reads("the disk of your home folder", &env.home) {
+        env.tell(AT_HOME, line);
+    }
     items(AT_HOME, &walk)
 }
 
@@ -372,18 +439,18 @@ pub fn walk_disks(env: &Env) -> Vec<Attached> {
     mounts.insert(env.home.clone());
     let walks: Vec<_> = disks::attached()
         .into_iter()
-        .map(|disk| {
+        .map(|root| {
             let beat = Arc::new(AtomicU64::new(0));
             let (sender, answer) = mpsc::channel();
-            let (root, mounts, count) = (disk.path.clone(), mounts.clone(), Arc::clone(&beat));
+            let (disk, mounts, count) = (root.clone(), mounts.clone(), Arc::clone(&beat));
             // The thread of a disk that never answers stays behind.
             std::thread::spawn(move || {
-                let space = space(&root);
-                let walk = (!disks::holds_backups(&root))
-                    .then(|| walk(Place::Disk, &root, &mounts, &count));
+                let space = space(&disk);
+                let walk = (!disks::holds_backups(&disk))
+                    .then(|| walk(Place::Disk, &disk, &mounts, &count));
                 let _ = sender.send((space, walk));
             });
-            (disk.path, beat, answer)
+            (root, beat, answer)
         })
         .collect();
     walks
@@ -412,6 +479,11 @@ fn walked<'a>(env: &'a Env, rule: &'static str) -> Vec<&'a Walk> {
                 if rule != BUILDS || !walk.builds.is_empty() {
                     env.tell(rule, space.clone());
                 }
+                if rule == ON_DISKS
+                    && let Some(line) = system::no_reads(&disk, root)
+                {
+                    env.tell(rule, line);
+                }
                 refused(env, rule, walk);
                 walks.push(walk);
             }
@@ -419,10 +491,7 @@ fn walked<'a>(env: &'a Env, rule: &'static str) -> Vec<&'a Walk> {
                 rule,
                 format!("{disk} holds backups of Time Machine, so Cransweep leaves it out."),
             ),
-            Answer::Silence => env.tell(
-                rule,
-                format!("{disk} does not answer, or macOS waits for your permission to read it."),
-            ),
+            Answer::Silence => env.tell(rule, format!("{disk} {}.", system::SILENCE)),
         }
     }
     walks
@@ -486,12 +555,14 @@ fn wait<T>(beat: &AtomicU64, answer: &mpsc::Receiver<T>, silence: Duration) -> O
 
 fn refused(env: &Env, rule: &'static str, walk: &Walk) {
     for folder in &walk.refused {
+        env.tell(rule, system::refused(&tilde(folder)));
+    }
+    if let Some(root) = &walk.managed {
         env.tell(
             rule,
             format!(
-                "macOS does not let Cransweep read {}. System Settings > Privacy & Security > \
-                 Files & Folders allows it.",
-                tilde(folder)
+                "A program such as Syncthing manages the files in {}, so they have no row.",
+                tilde(root)
             ),
         );
     }
@@ -502,6 +573,24 @@ fn items(rule: &str, walk: &Walk) -> Vec<Item> {
         .iter()
         .map(|(path, meta)| item(rule, path.clone(), meta))
         .collect()
+}
+
+// The rows of a card for big files. A computer can have thousands of them.
+const MOST_ROWS: usize = 200;
+
+/// The items of `sorted` that get a row, then a line about the others.
+pub fn largest(mut sorted: Vec<Item>) -> (Vec<Item>, Option<Line>) {
+    if sorted.len() <= MOST_ROWS {
+        return (sorted, None);
+    }
+    let others = sorted.split_off(MOST_ROWS);
+    let size = others.iter().map(|item| item.bytes).sum();
+    let line = format!(
+        "These are the {MOST_ROWS} largest files. {} smaller ones have no row, {} together.",
+        others.len(),
+        bytes(size)
+    );
+    (sorted, Some(line.into()))
 }
 
 fn item(rule: &str, path: PathBuf, meta: &fs::Metadata) -> Item {
@@ -524,8 +613,8 @@ fn item(rule: &str, path: PathBuf, meta: &fs::Metadata) -> Item {
 // The last known use of the file. A file from an old archive keeps its old
 // dates, but the date of its entry in the file system is new. macOS moves the
 // access date only when it is older than the change of the file, or when a
-// program maps the file into memory. So a file that a program reads each day
-// can look old.
+// program maps the file into memory. Linux moves it once a day, or never with
+// the option noatime. So a file that a program reads each day can look old.
 fn last_touch(meta: &fs::Metadata) -> Option<SystemTime> {
     let entry = u64::try_from(meta.ctime())
         .ok()
@@ -563,11 +652,10 @@ pub fn look_again(env: &Env, known: &[Item]) -> Vec<Item> {
 
 // Why the file stays, whatever its age is.
 fn kept(open: &HashMap<&str, &str>, path: &Path, meta: &fs::Metadata) -> Option<String> {
-    const LOCKS: u32 = libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND;
     if open.is_empty() {
         return Some("the list of open files is not known".to_owned());
     }
-    if meta.st_flags() & LOCKS != 0 {
+    if system::locked(path, meta) {
         return Some("it is locked".to_owned());
     }
     if !path.parent().is_some_and(fsutil::writable) {
@@ -600,14 +688,58 @@ fn note(env: &Env, path: &Path, meta: &fs::Metadata, size: u64) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_with_a_mark_belongs_to_a_program() {
+        for mark in [
+            ".stfolder",
+            ".sync_0123456789ab.db",
+            "rev00000.dat",
+            "duplicity-full.20260101T000000Z.vol1.difftar.gpg",
+        ] {
+            assert!(managed(mark, true), "{mark}");
+        }
+        for name in ["sync.db", "review.dat", "rev1.dat", "film.gpg", ".stignore"] {
+            assert!(!managed(name, true), "{name}");
+        }
+        assert!(managed(".dropbox", true) && !managed(".dropbox", false));
+    }
+
+    #[test]
+    fn a_card_lists_the_largest_files() {
+        let files = |count: u64| -> Vec<Item> {
+            let item = |n: u64| {
+                let mut item = Item::new(AT_HOME, &n.to_string(), "film", Action::Remove(vec![]));
+                item.bytes = (count - n) * 1_000_000;
+                item
+            };
+            (0..count).map(item).collect()
+        };
+        assert_eq!(largest(files(200)), (files(200), None));
+        let (shown, line) = largest(files(203));
+        assert_eq!(shown, files(203)[..200]);
+        assert_eq!(
+            line.unwrap().text,
+            "These are the 200 largest files. 3 smaller ones have no row, 6.0 MB together."
+        );
+    }
     use crate::rules::Rule;
     use crate::rules::tests::{env, process};
 
-    // A home folder with one big file. APFS clones the others from it, so they
-    // take no space.
+    // A home folder with big files. APFS clones the others from the first one.
+    // Linux reserves the space without a write.
     struct Files {
         root: PathBuf,
         first: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reserve(path: &Path) {
+        use std::os::fd::AsRawFd;
+        let file = fs::File::create(path).unwrap();
+        // SAFETY: the file is open for the time of the call.
+        let status = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, BIG as libc::off_t) };
+        assert_eq!(status, 0, "{}", path.display());
     }
 
     impl Files {
@@ -619,14 +751,20 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(&root).unwrap();
             let first = root.join("first.mov");
+            #[cfg(target_os = "macos")]
             fs::write(&first, vec![1; BIG as usize]).unwrap();
+            #[cfg(target_os = "linux")]
+            reserve(&first);
             Self { root, first }
         }
 
         fn add(&self, path: &str) -> PathBuf {
             let path = self.root.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
+            #[cfg(target_os = "macos")]
             fs::copy(&self.first, &path).unwrap();
+            #[cfg(target_os = "linux")]
+            reserve(&path);
             path
         }
 
@@ -659,6 +797,7 @@ mod tests {
         for path in [
             "Library/Caches/data.db",
             ".Trash/film.mov",
+            "actions-runner-app/_work/app/film.mov",
             ".codex/sessions/chat.jsonl",
             "unmerged/app/work.patch",
             "code/.git/objects/pack/big.pack",
@@ -681,16 +820,29 @@ mod tests {
         fs::hard_link(&twice, files.root.join("second.mov")).unwrap();
         std::os::unix::fs::symlink(&files.first, files.root.join("link.mov")).unwrap();
 
+        if cfg!(target_os = "linux") {
+            // A folder of the person there.
+            fs::remove_dir_all(files.root.join("Library")).unwrap();
+        }
+        fs::create_dir(files.root.join(".dropbox")).unwrap();
         let mut env = files.env();
         env.mounts.insert(mounted.parent().unwrap().to_path_buf());
         let found = at_home(&env);
-        assert_eq!(labels(&found), ["disk.iso", "first.mov", "model.gguf"]);
-        assert!(env.told(AT_HOME).is_empty());
+        // On Linux each hidden folder of home holds the data of an app.
+        if cfg!(target_os = "macos") {
+            assert_eq!(labels(&found), ["disk.iso", "first.mov", "model.gguf"]);
+            assert!(env.told(AT_HOME).is_empty());
+        } else {
+            assert_eq!(labels(&found), ["disk.iso", "first.mov"]);
+        }
         // The guard of a delete agrees with the walk.
         for item in &found {
             assert!(in_reach(&item.paths[0], &files.root, &[]), "{}", item.id);
         }
-        for path in ["Library/Caches/data.db", "code/.git/objects/pack/big.pack"] {
+        for path in [
+            "actions-runner-app/_work/app/film.mov",
+            "code/.git/objects/pack/big.pack",
+        ] {
             assert!(
                 !in_reach(&files.root.join(path), &files.root, &[]),
                 "{path}"
@@ -698,6 +850,16 @@ mod tests {
         }
         assert!(!in_reach(&files.root, &files.root, &[]));
         assert!(!in_reach(&cache, Path::new("/Users/other"), &[]));
+        // Syncthing has the whole folder. The card says so.
+        fs::create_dir(files.root.join(".stfolder")).unwrap();
+        let env = files.env();
+        assert!(at_home(&env).is_empty());
+        let told = env.told(AT_HOME);
+        assert!(
+            told.iter()
+                .any(|line| line.text.contains("manages the files")),
+            "{told:?}"
+        );
     }
 
     #[test]
@@ -705,13 +867,17 @@ mod tests {
         let files = Files::new("age");
         let open = files.add("open.mov");
         let locked = files.add("locked.mov");
-        files.add(".models/model.gguf");
+        let models = if cfg!(target_os = "macos") {
+            ".models"
+        } else {
+            "models/.models"
+        };
+        files.add(&format!("{models}/model.gguf"));
+        // Only root can lock a file on Linux.
+        let locks = cfg!(target_os = "macos");
         let lock = |flag: &str| {
-            let status = std::process::Command::new("chflags")
-                .arg(flag)
-                .arg(&locked)
-                .status();
-            assert!(status.unwrap().success());
+            let mut chflags = std::process::Command::new("chflags");
+            assert!(!locks || chflags.arg(flag).arg(&locked).status().unwrap().success());
         };
         lock("uchg");
         let foreign = files.add("foreign/foreign.mov");
@@ -747,7 +913,8 @@ mod tests {
         let by = |label: &str| items.iter().find(|item| item.label == label).unwrap();
         assert_eq!(by("first.mov").busy, None);
         assert_eq!(by("open.mov").busy.as_deref(), Some("Editor has it open"));
-        assert_eq!(by("locked.mov").busy.as_deref(), Some("it is locked"));
+        let reason = locks.then_some("it is locked");
+        assert_eq!(by("locked.mov").busy.as_deref(), reason);
         let foreign = by("foreign.mov").busy.as_deref();
         assert_eq!(
             foreign,
@@ -758,7 +925,10 @@ mod tests {
             note.starts_with("A program keeps it in a hidden folder"),
             "{note}"
         );
-        assert!(note.contains("shares its blocks"), "{note}");
+        assert_eq!(
+            note.contains("shares its blocks"),
+            cfg!(target_os = "macos")
+        );
     }
 
     // A file from an old archive has old dates, but it came here now.
@@ -779,17 +949,10 @@ mod tests {
     }
 
     #[test]
-    fn disks_keep_the_folders_of_macos() {
+    fn disks_keep_the_folders_of_systems() {
         let files = Files::new("disk");
         let root = files.root.join("Stick");
-        let disk = Mount {
-            path: root.clone(),
-            source: "/dev/disk9s1".to_owned(),
-            kind: "exfat".to_owned(),
-            local: true,
-            writable: true,
-            visible: true,
-        };
+        let disk = root.clone();
         let home = Path::new("/Users/me");
         let reach = |path: &str| {
             let path = files.add(path);
@@ -797,11 +960,16 @@ mod tests {
         };
         assert!(reach("Stick/film.mov"));
         assert!(reach("Stick/Films/2019/film.mov"));
+        assert!(reach("Stick/var/film.mov"));
         for path in [
             "Stick/.Spotlight-V100/index.db",
             "Stick/System/film.mov",
             "Stick/Users/me/Library/film.mov",
+            "Stick/Users/me/AppData/film.mov",
+            "Stick/$Recycle.Bin/film.mov",
+            "Stick/Program Files/film.mov",
             "Stick/Backup.sparsebundle/bands/1",
+            "Stick/pagefile.sys",
             "Stick2/film.mov",
         ] {
             assert!(!reach(path), "{path}");
@@ -813,8 +981,19 @@ mod tests {
             home,
             std::slice::from_ref(&disk)
         ));
-        assert!(!in_reach(&root, home, &[disk]));
+        assert!(!in_reach(&root, home, std::slice::from_ref(&disk)));
         let walk = walk(Place::Disk, &root, &HashSet::new(), &AtomicU64::new(0));
+        assert_eq!(walk.files.len(), 3, "{:?}", walk.files);
+        // The folders of a Linux system are closed, the same names on a disk with
+        // files of the person are not. A server for photos keeps its own list.
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::write(root.join("etc/os-release"), b"ID=linux").unwrap();
+        assert!(!reach("Stick/var/film.mov"));
+        files.add("Stick/Photos/upload/1/film.mov");
+        files.add("Stick/Photos/Cloud/film.mov");
+        fs::write(root.join("Photos/upload/.immich"), b"").unwrap();
+        fs::write(root.join("Photos/Cloud/.sync_0123456789ab.db"), b"").unwrap();
+        let walk = super::walk(Place::Disk, &root, &HashSet::new(), &AtomicU64::new(0));
         assert_eq!(walk.files.len(), 2, "{:?}", walk.files);
     }
 
@@ -847,14 +1026,7 @@ mod tests {
         assert!(walk.files.is_empty(), "{:?}", walk.files);
 
         // The guard of a delete agrees with the walk.
-        let disk = Mount {
-            path: root.clone(),
-            source: "/dev/disk9s1".to_owned(),
-            kind: "apfs".to_owned(),
-            local: true,
-            writable: true,
-            visible: true,
-        };
+        let disk = root.clone();
         let home = root.join("me");
         let reach = |path: &Path| build_in_reach(path, &home, std::slice::from_ref(&disk));
         assert!(reach(&plain) && reach(&named));

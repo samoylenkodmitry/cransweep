@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::system;
+
 /// The home folder.
 pub fn home() -> PathBuf {
     std::env::var_os("HOME")
@@ -14,14 +16,11 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// The temporary folder that all users of the Mac share.
-pub const SHARED_TEMP: &str = "/private/tmp";
-
 /// The folder where Claude Code keeps the scratch files of its sessions.
 pub fn claude_scratch() -> PathBuf {
     // SAFETY: `getuid` has no arguments and can't fail.
     let user = unsafe { libc::getuid() };
-    Path::new(SHARED_TEMP).join(format!("claude-{user}"))
+    Path::new(system::SHARED_TEMP).join(format!("claude-{user}"))
 }
 
 /// Whether the entry `name` of the scratch folder of Claude Code holds one
@@ -87,8 +86,9 @@ impl Size {
 
 /// Measures the files under `path`. Each name of a file with several names
 /// counts its part of the blocks, as the last name that goes frees them. The
-/// walk stays on the volume of `path` and does not follow symbolic links. APFS clones count
-/// in full, as the file system does not say which blocks two clones share.
+/// walk enters no folder where something is mounted and follows no symbolic
+/// link. Clones count in full, as the file system does not say which blocks
+/// two clones share.
 pub fn measure(path: &Path) -> Size {
     measure_with(path, &|_| None)
 }
@@ -125,7 +125,7 @@ pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size 
                 continue;
             };
             let entry_name = entry.file_name();
-            if meta.dev() != device {
+            if meta.dev() != device || (meta.is_dir() && system::hidden_mount(&entry.path())) {
                 size.mount.get_or_insert_with(|| entry.path());
                 continue;
             }
@@ -171,7 +171,7 @@ pub fn measure_with(path: &Path, known: &dyn Fn(&Path) -> Option<Size>) -> Size 
 }
 
 /// The bytes that a delete of the file `path` with `meta` gives back to the
-/// disk. Blocks that an APFS clone or a snapshot shares stay in use. A file
+/// disk. Blocks that a clone or a snapshot on APFS shares stay in use. A file
 /// with a second name keeps all its blocks.
 pub fn freed_by_delete(path: &Path, meta: &fs::Metadata) -> u64 {
     let blocks = meta.blocks() * 512;
@@ -181,56 +181,7 @@ pub fn freed_by_delete(path: &Path, meta: &fs::Metadata) -> u64 {
     if meta.nlink() > 1 {
         return 0;
     }
-    private_bytes(path).map_or(blocks, |private| private.min(blocks))
-}
-
-// The bytes of a file that no other file and no snapshot shares. `None` on a
-// disk that does not tell them.
-fn private_bytes(path: &Path) -> Option<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    // The kernel packs the answer to 4 bytes.
-    #[repr(C, packed(4))]
-    struct Answer {
-        length: u32,
-        returned: libc::attribute_set_t,
-        private: i64,
-    }
-    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut wanted = libc::attrlist {
-        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
-        reserved: 0,
-        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
-        volattr: 0,
-        dirattr: 0,
-        fileattr: 0,
-        // With the option for extended attributes the call reads them from
-        // the fork group.
-        forkattr: libc::ATTR_CMNEXT_PRIVATESIZE,
-    };
-    let mut answer = std::mem::MaybeUninit::<Answer>::zeroed();
-    // SAFETY: `path` is a valid C string, and the call writes at most the
-    // size of `Answer` into `answer`.
-    let status = unsafe {
-        libc::getattrlist(
-            path.as_ptr(),
-            (&raw mut wanted).cast(),
-            answer.as_mut_ptr().cast(),
-            size_of::<Answer>(),
-            libc::FSOPT_NOFOLLOW | libc::FSOPT_ATTR_CMN_EXTENDED,
-        )
-    };
-    if status != 0 {
-        return None;
-    }
-    // SAFETY: the structure holds only numbers and was zeroed before the call.
-    let answer = unsafe { answer.assume_init() };
-    let returned = answer.returned;
-    if returned.forkattr & libc::ATTR_CMNEXT_PRIVATESIZE == 0 {
-        return None;
-    }
-    let private = answer.private;
-    u64::try_from(private).ok()
+    system::private_bytes(path).map_or(blocks, |private| private.min(blocks))
 }
 
 /// Whether the person may add and delete entries in the folder `path`.
@@ -242,11 +193,12 @@ pub fn writable(path: &Path) -> bool {
     })
 }
 
-/// Whether another disk is mounted at the folder `path` with `meta`.
+/// Whether another disk or folder is mounted at the folder `path` with `meta`.
 pub fn is_mount(path: &Path, meta: &fs::Metadata) -> bool {
     path.parent()
         .and_then(|parent| fs::metadata(parent).ok())
         .is_some_and(|parent| parent.dev() != meta.dev())
+        || system::hidden_mount(path)
 }
 
 /// The subfolders of `dir`, sorted by name.
@@ -323,31 +275,16 @@ pub fn output(program: &str, args: &[&str]) -> Option<String> {
 
 /// The open files of all processes, as `lsof` writes them: a line with `c`
 /// and the name of a program, then a line with `n` and the path of each of
-/// its files. An app can hold a file open for days. `lsof` fails for the
-/// processes of other users and still tells the rest. The programs that
+/// its files. An app can hold a file open for days. The programs that
 /// Cransweep runs are left out: its other rules ask git about the same
-/// folders at this moment. So are the programs that watch checkouts. `-b`
-/// keeps `lsof` from calls that wait for a network share without an answer.
+/// folders at this moment. So are the programs that watch checkouts.
 pub fn open_files(processes: &[Process]) -> String {
-    let monitors: &HashSet<String> = &processes
+    let monitors: HashSet<String> = processes
         .iter()
         .filter(|process| process.watches_git())
         .map(|process| format!("p{}", process.pid))
         .collect();
-    Command::new("lsof")
-        .args(["-b", "-w", "-n", "-P", "-F", "cnR"])
-        // An app opened from Finder has no language. `lsof` then writes the
-        // letters outside ASCII as codes, and no path matches.
-        .env("LC_ALL", "en_US.UTF-8")
-        .output()
-        .map(|result| {
-            without_helpers(
-                &String::from_utf8_lossy(&result.stdout),
-                std::process::id(),
-                monitors,
-            )
-        })
-        .unwrap_or_default()
+    without_helpers(&system::open_files(), std::process::id(), &monitors)
 }
 
 // The part of the `lsof` text `open` that is not about the process `parent`,
@@ -377,10 +314,15 @@ fn without_helpers(open: &str, parent: u32, monitors: &HashSet<String>) -> Strin
 #[derive(Clone, Debug)]
 pub struct Process {
     pub pid: u32,
+    /// Its start tells which copy of a browser it uses.
+    #[cfg(target_os = "macos")]
     pub started: SystemTime,
     pub command: String,
-    /// The folder the process works in, when macOS tells it.
-    pub folder: Option<PathBuf>,
+    /// The folder the process works in, under each of its paths, when the
+    /// system tells it.
+    pub folders: Vec<PathBuf>,
+    /// The file of the program, when the system tells it.
+    pub file: Option<PathBuf>,
 }
 
 impl Process {
@@ -397,71 +339,6 @@ impl Process {
         let program = self.command.split(' ').next().unwrap_or_default();
         program.rsplit('/').next().unwrap_or(program)
     }
-}
-
-/// The processes of this computer, read from `ps`.
-pub fn processes(now: SystemTime) -> Vec<Process> {
-    let Some(text) = output("ps", &["-axww", "-o", "pid=,etime=,command="]) else {
-        return Vec::new();
-    };
-    text.lines()
-        .filter_map(|line| {
-            let (pid, line) = line.trim_start().split_once(' ')?;
-            let (elapsed, command) = line.trim_start().split_once(' ')?;
-            let seconds = elapsed_seconds(elapsed)?;
-            Some(Process {
-                pid: pid.parse().ok()?,
-                started: now - Duration::from_secs(seconds),
-                command: command.trim().to_owned(),
-                folder: pid.parse().ok().and_then(working_folder),
-            })
-        })
-        .collect()
-}
-
-// The working folder of a process. macOS tells it for processes of this
-// user only.
-fn working_folder(pid: libc::pid_t) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
-    let size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
-    // SAFETY: `info` has room for the `size` bytes that the call may fill.
-    let filled = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDVNODEPATHINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    if filled != size {
-        return None;
-    }
-    // SAFETY: the call filled the whole structure, which holds only numbers.
-    let info = unsafe { info.assume_init() };
-    let bytes: Vec<u8> = info
-        .pvi_cdir
-        .vip_path
-        .iter()
-        .flatten()
-        .map(|byte| *byte as u8)
-        .take_while(|byte| *byte != 0)
-        .collect();
-    (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
-}
-
-// `ps` writes elapsed time as [[dd-]hh:]mm:ss.
-fn elapsed_seconds(text: &str) -> Option<u64> {
-    let (days, clock) = match text.split_once('-') {
-        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
-        None => (0, text),
-    };
-    let mut seconds = 0u64;
-    for part in clock.split(':') {
-        seconds = seconds * 60 + part.parse::<u64>().ok()?;
-    }
-    Some(days * 86_400 + seconds)
 }
 
 /// The size of a volume and its free bytes.
@@ -492,7 +369,10 @@ pub fn disk_of(path: &Path) -> Disk {
     }
     // SAFETY: `statfs` returned success, so it filled the structure.
     let stats = unsafe { stats.assume_init() };
-    let block = stats.f_bsize as u64;
+    #[cfg(target_os = "linux")]
+    let block = u64::try_from(stats.f_frsize).unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    let block = u64::from(stats.f_bsize);
     Disk {
         total: stats.f_blocks * block,
         free: stats.f_bavail * block,
@@ -531,7 +411,7 @@ pub fn unix(time: SystemTime) -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-/// `bytes` in the decimal units Finder shows.
+/// `bytes` in decimal units, as Finder shows them.
 pub fn bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -579,13 +459,14 @@ mod tests {
     #[test]
     fn processes_tell_their_working_folder() {
         let here = std::env::current_dir().unwrap();
-        let folder = working_folder(std::process::id() as libc::pid_t);
-        assert_eq!(folder, Some(here));
-        assert!(
-            processes(SystemTime::now())
-                .iter()
-                .any(|process| process.folder.is_some())
-        );
+        let program = std::env::current_exe().unwrap();
+        let processes = system::processes(SystemTime::now());
+        let own = processes
+            .iter()
+            .find(|process| process.pid == std::process::id())
+            .unwrap();
+        assert!(own.folders.contains(&here), "{own:?}");
+        assert_eq!(own.file, Some(program));
     }
 
     #[test]
@@ -625,9 +506,11 @@ mod tests {
             let command = command.to_owned();
             Process {
                 pid: 1,
+                #[cfg(target_os = "macos")]
                 started: SystemTime::now(),
                 command,
-                folder: None,
+                folders: Vec::new(),
+                file: None,
             }
             .watches_git()
         };
@@ -660,12 +543,15 @@ mod tests {
             .current_dir(&folder)
             .spawn()
             .unwrap();
-        let all = output("lsof", &["-p", &child.id().to_string(), "-F", "cnR"]).unwrap();
+        let all = system::open_files();
         let left = without_helpers(&all, std::process::id(), &HashSet::new());
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(all.contains(&format!("n{}", folder.display())), "{all}");
-        assert_eq!(left, "");
+        let start = format!("p{}\n", child.id());
+        let part = all.split_once(&start).unwrap().1.split("\np").next();
+        let here = format!("n{}\n", folder.display());
+        assert!(part.unwrap().contains(&here), "{part:?}");
+        assert!(!left.contains(&start), "{left}");
     }
 
     #[test]

@@ -4,8 +4,9 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::fsutil::{self, name, subdirs};
 use crate::patch;
@@ -120,6 +121,26 @@ pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&result.stdout).into_owned())
+}
+
+/// The exit code and the answer of git in `dir` to `input`.
+pub fn ask(dir: &Path, args: &[&str], input: &str) -> Option<(i32, String)> {
+    let mut child = command(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?;
+    let text = std::thread::scope(|scope| {
+        scope.spawn(move || stdin.write_all(input.as_bytes()));
+        let mut text = Vec::new();
+        stdout.read_to_end(&mut text).ok().map(|_| text)
+    });
+    let code = child.wait().ok()?.code()?;
+    Some((code, String::from_utf8_lossy(&text?).into_owned()))
 }
 
 /// The kind of the checkout at `dir`. `None` for a folder that is no

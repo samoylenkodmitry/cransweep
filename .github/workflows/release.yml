@@ -1,9 +1,9 @@
 name: Release
 
-# A vMAJOR.MINOR.PATCH tag builds the Mac app of that commit and publishes it as a GitHub release.
-# A manual run builds, signs and notarizes the app the same way and publishes nothing. A pull
-# request that changes the release setup builds an app with an ad-hoc signature. Every run builds
-# on GitHub's runners.
+# A vMAJOR.MINOR.PATCH tag builds the Mac app and the Linux archive of that commit and publishes both
+# in one GitHub release. A manual run builds them the same way, signs and notarizes the Mac app and
+# publishes nothing. A pull request that changes the release setup builds a Mac app with an ad-hoc
+# signature and the Linux archive. Every run builds on GitHub's runners.
 on:
   push:
     tags:
@@ -15,6 +15,7 @@ on:
       - "scripts/release/**"
       - "scripts/release-app.sh"
       - "scripts/bundle-macos.sh"
+      - "scripts/bundle-linux.sh"
 
 permissions:
   contents: read
@@ -111,18 +112,69 @@ jobs:
           rm -f "$RUNNER_TEMP/asc.p8"
           bash scripts/release/macos-signing.sh cleanup
 
+  linux:
+    name: Linux archive
+    runs-on: ubuntu-latest
+    # The glibc of Debian 12 is older than that of the runner, so the binary runs on more systems
+    container: docker.io/library/rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install the tools of the build
+        run: |
+          apt-get update
+          # Cranpose optimizes its shaders with spirv-opt in a release build
+          apt-get install -y --no-install-recommends cmake clang pkg-config spirv-tools imagemagick
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the toolchain of rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          cargo --version
+      - name: Version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not match the version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "CRANSWEEP_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build the archive
+        run: bash scripts/bundle-linux.sh
+      - name: Check the program in the archive
+        run: |
+          prefix="$RUNNER_TEMP/prefix"
+          mkdir -p "$prefix" "$RUNNER_TEMP/empty-home"
+          tar -xzf "target/release/cransweep-$CRANSWEEP_VERSION-linux-x86_64.tar.gz" \
+            --strip-components=1 -C "$prefix"
+          newest=$(objdump -T "$prefix/bin/cransweep" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          echo "The binary needs $newest"
+          printf '%s\n' "$newest" GLIBC_2.35 | sort -VC
+          # The text scan of an empty home folder proves that the binary starts
+          HOME="$RUNNER_TEMP/empty-home" "$prefix/bin/cransweep" --list
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cransweep-linux
+          path: target/release/cransweep-*-linux-*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
   publish:
     name: Publish the release
     if: github.event_name == 'push'
-    needs: [mac]
+    needs: [mac, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: cransweep-mac
+          pattern: cransweep-*
           path: artifacts
+          merge-multiple: true
       - name: Write the notes
         env:
           SIGNED: ${{ needs.mac.outputs.signed }}
@@ -130,6 +182,11 @@ jobs:
         run: |
           {
             echo "- \`cransweep-$VERSION.dmg\`: the Mac app for Apple Silicon and macOS 14 or later. Open the disk image and drag Cransweep to Applications."
+            echo "- \`cransweep-$VERSION-linux-x86_64.tar.gz\`: the Linux app for x86_64 with glibc 2.35 or later and a Vulkan or OpenGL driver. This command installs it for your user:"
+            echo
+            echo '```'
+            echo "mkdir -p ~/.local && tar -xzf cransweep-$VERSION-linux-x86_64.tar.gz --strip-components=1 -C ~/.local"
+            echo '```'
             if [ "$SIGNED" != true ]; then
               echo
               echo "This app has no Developer ID signature. macOS refuses it until you run once:"

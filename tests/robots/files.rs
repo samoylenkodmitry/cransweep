@@ -20,6 +20,12 @@ const LIMIT: Duration = Duration::from_secs(60);
 const FILMS: [&str; 3] = ["Movies/first.mov", "Downloads/second.mov", "third.mov"];
 const GONE: usize = 1;
 
+// The start of the line under the title after a scan.
+fn scanned() -> String {
+    let computer = cransweep::system::COMPUTER;
+    format!("The trash that comes back on this {computer}. Last scan")
+}
+
 fn save(robot: &Robot, name: &str) -> Result<(), String> {
     let shot = robot.screenshot()?;
     let dir = std::env::var_os("CRANSWEEP_CAPTURES")
@@ -97,7 +103,7 @@ fn slide(robot: &Robot, from: Duration, to: Duration) -> Result<(), String> {
 }
 
 fn check(robot: &Robot, home: &Path) -> Result<(), String> {
-    wait_for(robot, "The trash that comes back on this Mac. Last scan")?;
+    wait_for(robot, &scanned())?;
     robot.pump_frames(4)?;
     save(robot, "1-scanned")?;
     place(robot, "Each card has its own age limit")?;

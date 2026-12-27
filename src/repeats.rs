@@ -500,34 +500,39 @@ pub(crate) fn series_in(
         .collect()
 }
 
-// The members that git ignores and has no file of.
-fn ignored(folder: &Path, members: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut left = Vec::new();
-    for part in members.chunks(1_000) {
-        let names: Vec<String> = part.iter().map(|member| name(member)).collect();
-        let ask = |command: &[&str]| -> HashSet<String> {
-            let mut args = command.to_vec();
-            args.push("--");
-            args.extend(names.iter().map(String::as_str));
-            checkout::git(folder, &args)
-                .unwrap_or_default()
-                .lines()
-                .map(|line| line.split('/').next().unwrap_or(line).to_owned())
-                .collect()
-        };
-        let ignored = ask(&["check-ignore"]);
-        if ignored.is_empty() {
-            continue;
-        }
-        let tracked = ask(&["ls-files"]);
-        left.extend(
-            part.iter()
-                .zip(&names)
-                .filter(|(_, name)| ignored.contains(*name) && !tracked.contains(*name))
-                .map(|(member, _)| member.clone()),
-        );
-    }
-    left
+// The paths of `members` that git ignores and has no file of. All are in the
+// repository at `root`. Git needs long to load the list of files of a large one,
+// so it gets one question about all of them.
+fn ignored(root: &Path, members: &[PathBuf]) -> HashSet<PathBuf> {
+    let asked: Vec<String> = members
+        .iter()
+        .filter_map(|member| Some(member.strip_prefix(root).ok()?.to_str()?.to_owned()))
+        .collect();
+    // Without this option git looks for each path in the whole list.
+    let question = ["check-ignore", "-z", "--stdin", "--no-index"];
+    // Git ends with 1 when it ignores none.
+    let Some((0, ignored)) = checkout::ask(root, &question, &asked.join("\0")) else {
+        return HashSet::new();
+    };
+    let kept = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--ignored",
+        "--exclude-standard",
+    ];
+    let Some(kept) = checkout::git(root, &kept) else {
+        return HashSet::new();
+    };
+    let kept: HashSet<&Path> = kept
+        .split('\0')
+        .flat_map(|file| Path::new(file).ancestors())
+        .collect();
+    ignored
+        .split('\0')
+        .filter(|path| !path.is_empty() && !kept.contains(Path::new(path)))
+        .map(|path| root.join(path))
+        .collect()
 }
 
 pub fn series(env: &Env) -> Vec<Item> {
@@ -544,13 +549,13 @@ pub fn series(env: &Env) -> Vec<Item> {
             .map(|copy| format!("the copy of {} that stays is in it", name(&copy.kept)))
     };
     let all: Vec<&Series> = tree.series.iter().collect();
-    let mut found: Vec<(&Series, Vec<(PathBuf, Size)>)> = fsutil::parallel(&all, |series| {
+    let all: Vec<(&Series, Vec<PathBuf>)> = fsutil::parallel(&all, |series| {
         // Only git can say that folders with bare numbers are output. They
         // can also be the chapters of a book.
         if !series.named && !series.in_git {
             return None;
         }
-        let mut members: Vec<PathBuf> = series
+        let members: Vec<PathBuf> = series
             .members
             .iter()
             .filter(|member| {
@@ -560,9 +565,35 @@ pub fn series(env: &Env) -> Vec<Item> {
             })
             .cloned()
             .collect();
-        if members.len() >= SERIES_MEMBERS && series.in_git {
-            members = ignored(&series.folder, members);
-        }
+        (members.len() >= SERIES_MEMBERS).then_some((*series, members))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut repositories: BTreeMap<&Path, Vec<PathBuf>> = BTreeMap::new();
+    for (series, members) in all.iter().filter(|(series, _)| series.in_git) {
+        let root = series
+            .folder
+            .ancestors()
+            .find(|folder| folder.join(".git").exists());
+        repositories
+            .entry(root.unwrap_or(&series.folder))
+            .or_default()
+            .extend(members.iter().cloned());
+    }
+    let repositories: Vec<(&Path, Vec<PathBuf>)> = repositories.into_iter().collect();
+    let output: HashSet<PathBuf> =
+        fsutil::parallel(&repositories, |(root, members)| ignored(root, members))
+            .into_iter()
+            .flatten()
+            .collect();
+    let mut found: Vec<(&Series, Vec<(PathBuf, Size)>)> = fsutil::parallel(&all, |found| {
+        let (series, members) = found;
+        let members: Vec<PathBuf> = members
+            .iter()
+            .filter(|member| !series.in_git || output.contains(*member))
+            .cloned()
+            .collect();
         if members.len() < SERIES_MEMBERS {
             return None;
         }
