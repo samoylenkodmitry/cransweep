@@ -77,8 +77,10 @@ pub struct Done {
     pub deleted: usize,
     /// The bytes of the removed files.
     pub freed: u64,
-    /// The items that stayed because they came into use or went away, each
-    /// with its reason.
+    /// The items that something else deleted between the scan and this delete,
+    /// such as a build folder inside a worktree that went first.
+    pub gone: usize,
+    /// The items that stayed because they came into use, each with its reason.
     pub stayed: Vec<String>,
     /// The items that are not gone in full, each with its first error.
     pub errors: Vec<String>,
@@ -104,6 +106,7 @@ impl Done {
             1 => line.push_str(&format!(" 1 patch saved in ~/{}.", patch::FOLDER)),
             count => line.push_str(&format!(" {count} patches saved in ~/{}.", patch::FOLDER)),
         }
+        line.push_str(&self.gone_already());
         if !self.stayed.is_empty() {
             line.push_str(&format!(" {} stayed.", self.stayed.len()));
         }
@@ -111,6 +114,15 @@ impl Done {
             line.push_str(&format!(" {} failed.", self.errors.len()));
         }
         line
+    }
+
+    /// A sentence about the items that were gone, or nothing without one.
+    pub fn gone_already(&self) -> String {
+        match self.gone {
+            0 => String::new(),
+            1 => " 1 was gone already.".to_owned(),
+            count => format!(" {count} were gone already."),
+        }
     }
 }
 
@@ -581,7 +593,7 @@ impl Store {
         self.set_running(rule.id, Step::Checking, &progress);
         let env = Env::read();
         let scanned = self.scan_again(rule, &env);
-        let (items, stayed) = pick(rule, asked, &scanned, env.now, limit);
+        let (items, stayed, gone) = pick(rule, asked, &scanned, env.now, limit);
         progress.items = items.len();
         progress.total = items.iter().map(|item| item.bytes).sum();
         self.set_running(rule.id, Step::Deleting, &progress);
@@ -615,6 +627,7 @@ impl Store {
             asked: asked.len(),
             deleted: outcome.deleted,
             freed: outcome.freed,
+            gone,
             stayed,
             errors: outcome.errors,
             saved: outcome.saved,
@@ -659,30 +672,44 @@ impl Default for Store {
 }
 
 // The items of `scanned` that a delete of the items `asked` may delete, then a
-// line for each one that stays.
+// line for each one that stays, then the number of those that are gone.
 fn pick(
     rule: &Rule,
     asked: &[Asked],
     scanned: &[Item],
     now: SystemTime,
     limit: Limit,
-) -> (Vec<Item>, Vec<String>) {
+) -> (Vec<Item>, Vec<String>, usize) {
     let fresh = rule.listed(scanned, limit.at.unwrap_or(now), limit.age);
     still_free(asked, fresh, |id| {
-        let item = scanned.iter().find(|item| item.id == id)?;
-        Some(rules::changed(now, item.newest?))
+        let young = scanned
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.newest)
+            .map(|newest| rules::changed(now, newest));
+        // The folder of old builds stays when they go.
+        let there = rule.id != rules::OLD_BUILDS
+            && Path::new(path_of(id)).is_absolute()
+            && Path::new(path_of(id)).symlink_metadata().is_ok();
+        young.or_else(|| there.then(|| "the scan does not list it any more".to_owned()))
     })
 }
 
+fn path_of(id: &str) -> &str {
+    id.split_once(':').map_or(id, |(_, path)| path)
+}
+
 // The items of `fresh` that the person asked to delete and that are still as
-// the window showed them, then a line for each one that stays. `young` says why
-// an item has no row any more, when it is still there.
+// the window showed them, then a line for each one that stays, then the number
+// of those that are gone. `there` says why an item has no row any more, when it
+// is still there.
 fn still_free(
     asked: &[Asked],
     mut fresh: Vec<Item>,
-    young: impl Fn(&str) -> Option<String>,
-) -> (Vec<Item>, Vec<String>) {
+    there: impl Fn(&str) -> Option<String>,
+) -> (Vec<Item>, Vec<String>, usize) {
     let mut stayed = Vec::new();
+    let mut gone = 0;
     for Asked { id, saves, seen } in asked {
         match fresh.iter_mut().find(|item| &item.id == id) {
             Some(item) => {
@@ -698,15 +725,14 @@ fn still_free(
                     stayed.push(format!("{}: {busy}", item.label));
                 }
             }
-            None => stayed.push(format!(
-                "{}: {}",
-                id.split_once(':').map_or(id.as_str(), |(_, path)| path),
-                young(id).unwrap_or_else(|| "went away".to_owned())
-            )),
+            None => match there(id) {
+                Some(reason) => stayed.push(format!("{}: {reason}", path_of(id))),
+                None => gone += 1,
+            },
         }
     }
     fresh.retain(|item| item.busy.is_none() && asked.iter().any(|asked| asked.id == item.id));
-    (fresh, stayed)
+    (fresh, stayed, gone)
 }
 
 /// The items of `rule` as its card lists them, the largest first. `age` is the
@@ -884,16 +910,63 @@ mod tests {
             saves,
             seen: None,
         });
-        let (free, stayed) = still_free(&asked, fresh, |_| None);
+        let (free, stayed, gone) = still_free(&asked, fresh, |_| None);
         let free: Vec<&str> = free.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(free, ["/a/told", "/a/clean"]);
-        assert_eq!(
+        assert_eq!(stayed, ["/a/new: it has new work without a copy"]);
+        assert_eq!(gone, 1);
+    }
+
+    // Each card has its own limit.
+    const OWN: Limit = Limit {
+        at: None,
+        age: None,
+    };
+
+    #[test]
+    fn what_another_delete_took_is_no_problem() {
+        let root = std::env::temp_dir().join(format!("cransweep-gone-{}", std::process::id()));
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let asked = |rule: &str, path: &Path| Asked {
+            id: format!("{rule}:{}", path.display()),
+            saves: false,
+            seen: None,
+        };
+        let now = SystemTime::now();
+        // The builds that `cargo-seed` took from a folder that stays, then
+        // those of a folder that the card before this one took.
+        let rule = rules::rule("old-builds").unwrap();
+        let both = [
+            asked("old-builds", &target),
+            asked("old-builds", &root.join("a/target")),
+        ];
+        let (items, stayed, gone) = pick(rule, &both, &[], now, OWN);
+        assert_eq!((items.len(), stayed.len(), gone), (0, 0, 2));
+        let done = Done {
+            asked: 3,
+            deleted: 1,
+            freed: 0,
+            gone,
             stayed,
-            [
-                "/a/new: it has new work without a copy",
-                "/a/gone: went away"
-            ]
+            errors: Vec::new(),
+            saved: Vec::new(),
+        };
+        assert!(done.ok());
+        assert_eq!(
+            done.summary("Old builds"),
+            "Old builds: deleted 1 of 3, 0 B freed. 2 were gone already."
         );
+        // A build folder that is still there did not go.
+        let rule = rules::rule("builds").unwrap();
+        let both = [
+            asked("builds", &target),
+            asked("builds", &root.join("a/target")),
+        ];
+        let (_, stayed, gone) = pick(rule, &both, &[], now, OWN);
+        assert_eq!(gone, 1);
+        assert!(stayed.len() == 1 && stayed[0].ends_with("does not list it any more"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     // Entries of a temporary folder that share one row, by minutes of age.
@@ -927,7 +1000,7 @@ mod tests {
             age: hour,
             at: Some(scan),
         };
-        let (items, stayed) = pick(rule, &asked, &scanned, later, limit);
+        let (items, stayed, _) = pick(rule, &asked, &scanned, later, limit);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].paths, [Path::new("/a/600")]);
         assert!(stayed.is_empty(), "{stayed:?}");

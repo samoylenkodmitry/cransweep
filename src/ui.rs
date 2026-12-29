@@ -849,10 +849,11 @@ fn DoneLines(done: Done) {
                         }
                         Text(
                             format!(
-                                "The last delete removed {} of {} items and freed {}.",
+                                "The last delete removed {} of {} items and freed {}.{}",
                                 done.deleted,
                                 done.asked,
-                                bytes(done.freed)
+                                bytes(done.freed),
+                                done.gone_already()
                             ),
                             Modifier::empty().weight(1.0),
                             colored(&liquid_typography().footnote, colors.label),

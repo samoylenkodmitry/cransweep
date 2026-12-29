@@ -873,7 +873,7 @@ const GODOT_IMPORTS: &str = "Godot import cache";
 const CARGO_TARGET: &str = "Cargo target";
 /// A Cargo target folder with a name or a place of its own.
 const CARGO_OUTPUT: &str = "Cargo output";
-const OLD_BUILDS: &str = "old-builds";
+pub(crate) const OLD_BUILDS: &str = "old-builds";
 
 fn builds(env: &Env) -> Vec<Item> {
     let builds: Vec<&Build> = env

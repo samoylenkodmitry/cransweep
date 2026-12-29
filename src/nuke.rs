@@ -173,6 +173,10 @@ fn run(
             Err(error) => failures.push(error),
         },
         Action::RemoveOldBuilds { path } => {
+            // It can go as a whole between the scan and here.
+            if fs::symlink_metadata(path).is_err() {
+                return failures;
+            }
             // The folder can be another one now.
             let aside = guard(path).and_then(|()| {
                 if !old_builds::is_target(path) {
@@ -882,6 +886,11 @@ mod tests {
         assert!(old.iter().all(|path| !path.exists()));
         assert_eq!(fsutil::subdirs(&target.join("debug/build/ui")).len(), 1);
         assert!(!target.join(old_builds::SET_ASIDE).exists());
+        // The whole folder goes first when both rows have a tick.
+        let whole = item(Action::Remove(vec![target.clone()]));
+        let outcome = nuke(&[whole, item(action(&target))], &mut |_| {});
+        assert_eq!(outcome.errors, Vec::<String>::new());
+        assert!(!target.exists());
         // A folder without a profile of Cargo.
         fs::create_dir_all(root.join("notes/debug/incremental/a")).unwrap();
         let outcome = nuke(&[item(action(&root.join("notes")))], &mut |_| {});
