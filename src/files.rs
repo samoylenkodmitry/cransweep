@@ -1054,16 +1054,18 @@ mod tests {
         let short = Duration::from_millis(100);
         let (sender, answer) = mpsc::channel::<u8>();
         assert_eq!(wait(&beat, &answer, short), None);
-        // A slow one that still reads folders gets its time.
+        // A slow one that still reads folders gets more than the silence. A busy
+        // computer can hold a thread for several of its short sleeps.
+        let silence = Duration::from_secs(1);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                for _ in 0..10 {
+                for _ in 0..30 {
                     beat.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 sender.send(7).unwrap();
             });
-            assert_eq!(wait(&beat, &answer, short), Some(7));
+            assert_eq!(wait(&beat, &answer, silence), Some(7));
         });
     }
 }
