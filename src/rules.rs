@@ -14,6 +14,7 @@ use crate::fsutil::{self, Process, Size, name, output, subdirs, tilde};
 use crate::icons;
 use crate::model::{Action, Category, Item, Line};
 use crate::nuke;
+use crate::old_builds;
 use crate::patch;
 use crate::repeats::{self, ProjectCopy, Series};
 use crate::system;
@@ -395,6 +396,21 @@ pub const RULES: &[Rule] = &[
         min_bytes: 10 * MB,
         asks_git: true,
         find: builds,
+    },
+    Rule {
+        id: OLD_BUILDS,
+        title: "Old builds in build folders",
+        category: Category::Builds,
+        icon: icons::HISTORY,
+        about: "Cargo keeps a build of each crate for every change of its dependencies, flags or \
+                compiler and removes none. This finds those that a newer build replaced and the \
+                state for quick rebuilds that no build used for an hour. It also works in a \
+                folder where agents build now: a build waits for a moment. The next build of an \
+                old branch takes longer once.",
+        keeps: Keeps::Nothing,
+        min_bytes: 100 * MB,
+        asks_git: false,
+        find: old_builds_in_targets,
     },
     Rule {
         id: files::BUILDS,
@@ -854,8 +870,10 @@ impl Tree {
 
 const NPM_PACKAGES: &str = "npm packages";
 const GODOT_IMPORTS: &str = "Godot import cache";
+const CARGO_TARGET: &str = "Cargo target";
 /// A Cargo target folder with a name or a place of its own.
 const CARGO_OUTPUT: &str = "Cargo output";
+const OLD_BUILDS: &str = "old-builds";
 
 fn builds(env: &Env) -> Vec<Item> {
     let builds: Vec<&Build> = env
@@ -865,6 +883,50 @@ fn builds(env: &Env) -> Vec<Item> {
         .filter(|build| nuke::guard(&build.folder).is_ok())
         .collect();
     build_rows(env, "builds", &builds)
+}
+
+// The old builds in each Cargo target folder under home, also in one where a
+// build runs.
+fn old_builds_in_targets(env: &Env) -> Vec<Item> {
+    env.tree()
+        .builds
+        .iter()
+        .filter(|build| [CARGO_TARGET, CARGO_OUTPUT].contains(&build.kind))
+        .filter(|build| {
+            old_builds::is_target(&build.folder)
+                && nuke::guard(&build.folder).is_ok()
+                && git_state(&build.project, &name(&build.folder)) != GitState::Tracked
+        })
+        .filter_map(|build| {
+            let folder = &build.folder;
+            let old = old_builds::find(folder, env.now);
+            let bytes = fsutil::parallel(&old.paths, |path| fsutil::measure(path).bytes);
+            let owner = match name(folder).as_str() {
+                "target" => name(&build.project),
+                other => other.to_owned(),
+            };
+            let mut item = Item::new(
+                OLD_BUILDS,
+                &folder.to_string_lossy(),
+                format!("{owner}  old builds"),
+                Action::RemoveOldBuilds {
+                    path: folder.clone(),
+                },
+            )
+            .with_detail(tilde(folder))
+            .with_note(format!(
+                "{} and {} for quick rebuilds. The folder stays.",
+                counted(old.replaced, "replaced build"),
+                counted(old.paths.len() - old.replaced, "state")
+            ));
+            item.bytes = bytes.iter().sum();
+            (!old.paths.is_empty()).then_some(item)
+        })
+        .collect()
+}
+
+fn counted(count: usize, thing: &str) -> String {
+    format!("{count} {thing}{}", if count == 1 { "" } else { "s" })
 }
 
 fn disk_builds(env: &Env) -> Vec<Item> {
@@ -945,7 +1007,8 @@ fn build_rows(env: &Env, rule: &str, builds: &[&Build]) -> Vec<Item> {
         Some(if *kind == NPM_PACKAGES {
             item.optional(true)
                 .with_note("The project needs an install by its package manager afterwards.")
-        } else if let Some(other) = (*kind == CARGO_OUTPUT)
+        } else if let Some(other) = [CARGO_TARGET, CARGO_OUTPUT]
+            .contains(kind)
             .then(|| not_from_cargo(folder))
             .flatten()
         {
@@ -991,7 +1054,7 @@ pub fn build_kind(parent: &Path, child: &str) -> Option<&'static str> {
             || has("settings.gradle.kts")
     };
     match child {
-        "target" if has("Cargo.toml") => Some("Cargo target"),
+        "target" if has("Cargo.toml") => Some(CARGO_TARGET),
         "build" if has("pubspec.yaml") => Some("Flutter build"),
         ".dart_tool" if has("pubspec.yaml") => Some("Dart tool folder"),
         "build" if gradle() => Some("Gradle build"),
@@ -1045,7 +1108,10 @@ fn not_from_cargo(folder: &Path) -> Option<String> {
             | ".rustdoc_fingerprint.json"
             | ".future-incompat-report.json"
             | ".DS_Store" => true,
-            "doc" | "package" | "tmp" | "cargo-timings" => path.is_dir(),
+            "doc" | "package" | "tmp" | "cargo-timings" | "debug" | "release" => path.is_dir(),
+            // The files that the build of a Cranpose app makes, and the rest of
+            // a delete that something stopped.
+            "cranpose" | old_builds::SET_ASIDE => path.is_dir(),
             // The folder of a profile, such as `debug`.
             _ if path.join(".cargo-lock").is_file() => true,
             // The folder of a target platform holds profiles.
@@ -3011,6 +3077,33 @@ pub(crate) mod tests {
         fs::write(folder.join(".rustc_info.json"), b"{}").unwrap();
         fs::write(folder.join("CACHEDIR.TAG"), tag).unwrap();
         fs::write(folder.join("aarch64-linux-android/CACHEDIR.TAG"), tag).unwrap();
+    }
+
+    #[test]
+    fn a_busy_build_folder_shows_its_old_builds() {
+        let fixture = Fixture::new("busy-target");
+        let target = fixture.repo.join("target");
+        fs::write(fixture.repo.join("Cargo.toml"), b"[package]\n").unwrap();
+        let old = old_builds::tests::busy_target(&target);
+        let command = format!("rustc --out-dir {}/debug/build", target.display());
+        let env = env(&fixture.root, vec![process(&command, None)]);
+        assert!(builds(&env)[0].busy.is_some());
+        let items = old_builds_in_targets(&env);
+        assert_eq!(items.len(), 1, "{items:#?}");
+        let item = by_label(&items, "app  old builds");
+        assert_eq!((item.busy.clone(), item.optional), (None, false));
+        assert!((150_000..200_000).contains(&item.bytes), "{}", item.bytes);
+        let note = item.note.as_deref().unwrap();
+        assert!(
+            note.starts_with("1 replaced build and 1 state for"),
+            "{note}"
+        );
+        assert!(old.iter().all(|path| path.exists()));
+        // Results that a test run keeps beside the builds can have no copy.
+        assert!(!builds(&env)[0].optional);
+        fs::create_dir_all(target.join("verified")).unwrap();
+        let rows = builds(&env);
+        assert!(rows[0].optional && rows[0].note.as_deref().unwrap().contains("verified"));
     }
 
     #[test]

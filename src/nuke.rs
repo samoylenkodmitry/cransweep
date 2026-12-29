@@ -13,6 +13,7 @@ use crate::disks;
 use crate::files;
 use crate::fsutil;
 use crate::model::{Action, Item, Stamp};
+use crate::old_builds;
 use crate::patch;
 use crate::system;
 
@@ -171,6 +172,20 @@ fn run(
             Ok(()) => clear(path, progress, report, &mut failures),
             Err(error) => failures.push(error),
         },
+        Action::RemoveOldBuilds { path } => {
+            // The folder can be another one now.
+            let aside = guard(path).and_then(|()| {
+                if !old_builds::is_target(path) {
+                    return Err("it stays, it is no build folder of Cargo".to_owned());
+                }
+                let now = SystemTime::now();
+                old_builds::set_aside(path, &system::processes(now), now)
+            });
+            match aside {
+                Ok(aside) => clear(&aside, progress, report, &mut failures),
+                Err(error) => failures.push(error),
+            }
+        }
         Action::RemoveFile { path, seen } => {
             let result = guard_file(path).and_then(|()| remove_file(path, seen, progress, report));
             failures.extend(result.err());
@@ -354,13 +369,13 @@ fn clear(
 // A delete changes the date of the folder around the deleted one. That is no
 // work in the folder: a worktree whose build folder went must not look new.
 // Gives the folder its date back at the end of the delete.
-struct ParentDate {
+pub(crate) struct ParentDate {
     folder: PathBuf,
     modified: SystemTime,
 }
 
 impl ParentDate {
-    fn keep(path: &Path) -> Option<Self> {
+    pub(crate) fn keep(path: &Path) -> Option<Self> {
         let folder = path.parent()?.to_path_buf();
         let modified = fs::metadata(&folder).ok()?.modified().ok()?;
         Some(Self { folder, modified })
@@ -846,6 +861,33 @@ mod tests {
         assert_eq!(outcome.deleted, 0);
         assert!(outcome.errors[0].contains("another disk is mounted"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn old_builds_go_and_the_folder_stays() {
+        let root = scratch("replaced");
+        let target = root.join("target");
+        let old = old_builds::tests::busy_target(&target);
+        let action = |path: &Path| Action::RemoveOldBuilds {
+            path: path.to_path_buf(),
+        };
+        let outcome = nuke(&[item(action(&target))], &mut |_| {});
+        assert_eq!(outcome.errors, Vec::<String>::new());
+        assert_eq!(outcome.deleted, 1);
+        assert!(
+            (150_000..250_000).contains(&outcome.freed),
+            "{}",
+            outcome.freed
+        );
+        assert!(old.iter().all(|path| !path.exists()));
+        assert_eq!(fsutil::subdirs(&target.join("debug/build/ui")).len(), 1);
+        assert!(!target.join(old_builds::SET_ASIDE).exists());
+        // A folder without a profile of Cargo.
+        fs::create_dir_all(root.join("notes/debug/incremental/a")).unwrap();
+        let outcome = nuke(&[item(action(&root.join("notes")))], &mut |_| {});
+        assert!(outcome.errors[0].contains("no build folder"), "{outcome:?}");
+        assert!(root.join("notes/debug/incremental/a").exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

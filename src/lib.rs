@@ -14,6 +14,7 @@ pub mod icons;
 pub mod list;
 pub mod model;
 pub mod nuke;
+mod old_builds;
 pub mod patch;
 pub mod repeats;
 pub mod rules;
