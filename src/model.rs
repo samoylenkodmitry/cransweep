@@ -106,6 +106,9 @@ pub enum Action {
     RemoveClone { path: PathBuf, kept: PathBuf },
     /// Deletes a build folder on an attached disk, when it still is one.
     RemoveBuild { path: PathBuf },
+    /// Deletes the builds in a Cargo target folder that no build needs at that
+    /// moment. The folder itself stays.
+    RemoveOldBuilds { path: PathBuf },
     /// Deletes one file of the person when it is still the one that the scan
     /// saw. A locked file stays.
     RemoveFile { path: PathBuf, seen: Stamp },
@@ -150,7 +153,8 @@ impl Item {
             | Action::RemoveClone { path, .. }
             | Action::RemoveBuild { path }
             | Action::RemoveFile { path, .. } => vec![path.clone()],
-            Action::Run(_) => Vec::new(),
+            // The size is not that of the folder.
+            Action::RemoveOldBuilds { .. } | Action::Run(_) => Vec::new(),
         };
         let detail = paths
             .first()

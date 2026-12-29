@@ -219,7 +219,13 @@ impl AppState {
         };
         chosen
             .iter()
-            .filter(|item| item.paths.is_empty() || !item.paths.iter().all(covered))
+            .filter(|item| match &item.action {
+                // They go with their build folder, or with its worktree.
+                Action::RemoveOldBuilds { path } => {
+                    !path.ancestors().any(|folder| paths.contains(folder))
+                }
+                _ => item.paths.is_empty() || !item.paths.iter().all(covered),
+            })
             .map(|item| item.bytes)
             .sum()
     }
@@ -954,5 +960,25 @@ mod tests {
         assert_eq!(state.reclaimable(), 12);
         state.ticks.insert(tree.id, false);
         assert_eq!(state.reclaimable(), 9);
+        // The old builds in a build folder that goes, and those in another one.
+        let old = |target: &str, bytes: u64| {
+            let path = Path::new(target).to_path_buf();
+            let mut old = Item::new(
+                "old-builds",
+                target,
+                target,
+                Action::RemoveOldBuilds { path },
+            );
+            old.bytes = bytes;
+            old
+        };
+        state.found.insert(
+            "old-builds",
+            Found {
+                items: vec![old("/a/tree2/target", 1), old("/a/busy/target", 5)],
+                ..Found::default()
+            },
+        );
+        assert_eq!(state.reclaimable(), 14);
     }
 }
