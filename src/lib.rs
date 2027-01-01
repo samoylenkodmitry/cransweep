@@ -5,6 +5,7 @@
 //! after the last delete.
 
 pub mod age;
+mod build_folder;
 pub mod checkout;
 pub mod disks;
 pub mod files;

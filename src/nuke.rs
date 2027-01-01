@@ -6,8 +6,10 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
+use crate::build_folder::{self, Aside};
 use crate::checkout::{self, Kind};
 use crate::disks;
 use crate::files;
@@ -15,6 +17,7 @@ use crate::fsutil;
 use crate::model::{Action, Item, Stamp};
 use crate::old_builds;
 use crate::patch;
+use crate::rules;
 use crate::system;
 
 /// What a delete did.
@@ -168,10 +171,9 @@ fn run(
                 }
             }
         }
-        Action::RemoveBuild { path } => match guard_build(path) {
-            Ok(()) => clear(path, progress, report, &mut failures),
-            Err(error) => failures.push(error),
-        },
+        Action::RemoveBuild { folder, .. } | Action::RemoveBeside { folder, .. } => {
+            remove_build(item, folder, progress, report, &mut failures);
+        }
         Action::RemoveOldBuilds { path } => {
             // It can go as a whole between the scan and here.
             if fs::symlink_metadata(path).is_err() {
@@ -214,6 +216,107 @@ fn run(
         }
     }
     failures
+}
+
+// How long a build that started after the scan can keep its folder.
+const BUILD_ENDS: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+// How often the delete of a folder starts again when a program makes new files
+// in it.
+const TRIES: usize = 5;
+
+// Deletes the output in the build folder `folder`, or an entry beside it. What
+// goes moves aside first, so a build that starts meanwhile finds an empty folder
+// and not half of the old one. When the person forced the delete, it does not
+// wait for a build that runs.
+fn remove_build(
+    item: &Item,
+    folder: &Path,
+    progress: &mut Progress,
+    report: &mut dyn FnMut(&Progress),
+    failures: &mut Vec<String>,
+) {
+    // It can go as a whole between the scan and here.
+    if fs::symlink_metadata(folder).is_err() {
+        return;
+    }
+    if let Err(error) = guard(folder).or_else(|_| guard_build(folder)) {
+        failures.push(error);
+        return;
+    }
+    if rules::build_output(folder).is_none() {
+        failures.push("it stays, it is no build folder any more".to_owned());
+        return;
+    }
+    let forced = item.in_use.is_some();
+    let start = Instant::now();
+    let locks = loop {
+        let (locks, running) = build_folder::free_locks(folder);
+        if !running || forced {
+            break locks;
+        }
+        drop(locks);
+        if start.elapsed() >= BUILD_ENDS {
+            failures.push("it stays, a build runs in it".to_owned());
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    make_writable(folder);
+    let (going, whole) = match &item.action {
+        Action::RemoveBuild { parts, .. } => (
+            build_folder::output(folder, parts),
+            parts.iter().any(|part| part == folder),
+        ),
+        Action::RemoveBeside { paths, .. } => (paths.clone(), false),
+        _ => return,
+    };
+    // A folder that stays keeps its date.
+    let _date = ParentDate::keep(&folder.join(build_folder::SET_ASIDE));
+    let mut stuck = Vec::new();
+    // Without a place inside the folder, such as on a full disk, each entry goes
+    // where it is.
+    let aside = Aside::open(folder).ok().map(|mut aside| {
+        for path in &going {
+            let moved = fix_and_retry(path, folder, || {
+                aside.take(path).inspect_err(|_| make_writable(path))
+            });
+            if moved.is_err() {
+                stuck.push(path.clone());
+            }
+        }
+        aside.path
+    });
+    drop(locks);
+    if aside.is_none() {
+        stuck = going;
+    }
+    for path in stuck.iter().chain(&aside) {
+        clear_all(path, progress, report, failures);
+    }
+    // Only the lock files and the small files are left. A build that runs still
+    // needs the first ones, and a new build can have put its output there.
+    let (_locks, running) = build_folder::free_locks(folder);
+    if whole && !running && build_folder::output(folder, &[folder.to_path_buf()]).is_empty() {
+        clear(folder, progress, report, failures);
+    }
+}
+
+// `clear`, also when a program that works below `root` makes new files there.
+fn clear_all(
+    root: &Path,
+    progress: &mut Progress,
+    report: &mut dyn FnMut(&Progress),
+    failures: &mut Vec<String>,
+) {
+    let before = failures.len();
+    for _ in 0..TRIES {
+        clear(root, progress, report, failures);
+        if failures.len() > before || fs::symlink_metadata(root).is_err() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    failures.push(format!("a program still writes to {}", fsutil::tilde(root)));
 }
 
 // Deletes the file `path` of the person when it is the one that `seen`
@@ -402,7 +505,11 @@ const CARGO_MARKER: &str = ".cargo-ok";
 // `path` gets write permission and `path` loses the lock of its owner,
 // then `op` runs once more. Folders outside `root` are never changed. An
 // entry that is already gone counts as removed.
-fn fix_and_retry(path: &Path, root: &Path, op: impl Fn() -> io::Result<()>) -> io::Result<()> {
+fn fix_and_retry(
+    path: &Path,
+    root: &Path,
+    mut op: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     let error = match op() {
         Ok(()) => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -885,10 +992,10 @@ mod tests {
         );
         assert!(old.iter().all(|path| !path.exists()));
         assert_eq!(fsutil::subdirs(&target.join("debug/build/ui")).len(), 1);
-        assert!(!target.join(old_builds::SET_ASIDE).exists());
+        assert!(!target.join(build_folder::SET_ASIDE).exists());
         // The whole folder goes first when both rows have a tick.
-        let whole = item(Action::Remove(vec![target.clone()]));
-        let outcome = nuke(&[whole, item(action(&target))], &mut |_| {});
+        fs::write(root.join("Cargo.toml"), b"[package]").unwrap();
+        let outcome = nuke(&[item(whole(&target)), item(action(&target))], &mut |_| {});
         assert_eq!(outcome.errors, Vec::<String>::new());
         assert!(!target.exists());
         // A folder without a profile of Cargo.
@@ -903,14 +1010,115 @@ mod tests {
     fn a_build_folder_goes_only_from_an_attached_disk() {
         let dir = scratch("disk-build");
         fs::create_dir_all(dir.join("target/debug")).unwrap();
-        fs::write(dir.join("Cargo.toml"), b"[package]").unwrap();
-        let path = dir.join("target");
-        let outcome = nuke(&[item(Action::RemoveBuild { path })], &mut |_| {});
-        assert_eq!((outcome.deleted, outcome.freed), (0, 0));
-        assert!(outcome.errors[0].contains("no build folder on an attached disk"));
-        assert!(dir.join("target/debug").exists());
+        let folder = dir.join("target");
+        let error = guard_build(&folder).unwrap_err();
+        assert!(error.contains("no build folder on an attached disk"));
         // The other deletes reach no disk.
         assert!(guard(Path::new("/Volumes/Stick/code/app/target")).is_err());
+        // Without its project the folder is no build output any more.
+        let outcome = nuke(&[item(whole(&folder))], &mut |_| {});
+        assert_eq!((outcome.deleted, outcome.freed), (0, 0));
+        assert!(outcome.errors[0].contains("no build folder any more"));
+        assert!(folder.join("debug").exists());
+        fs::write(dir.join("Cargo.toml"), b"[package]").unwrap();
+        let outcome = nuke(&[item(whole(&folder))], &mut |_| {});
+        assert_eq!((outcome.deleted, outcome.errors.len()), (1, 0));
+        assert!(!folder.exists());
+        // Another delete took it.
+        let outcome = nuke(&[item(whole(&folder))], &mut |_| {});
+        assert_eq!((outcome.deleted, outcome.errors.len()), (1, 0));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn whole(folder: &Path) -> Action {
+        Action::RemoveBuild {
+            folder: folder.to_path_buf(),
+            parts: vec![folder.to_path_buf()],
+        }
+    }
+
+    #[test]
+    fn a_forced_delete_takes_a_folder_in_which_a_build_runs() {
+        let dir = scratch("forced");
+        let target = dir.join("target");
+        crate::rules::tests::cargo_output(&target);
+        fs::write(dir.join("Cargo.toml"), b"[package]").unwrap();
+        let deps = target.join("debug/deps");
+        for number in 0..2_000 {
+            let part = deps.join((number / 100).to_string());
+            fs::create_dir_all(&part).unwrap();
+            fs::write(part.join(format!("old-{number}.o")), b"old").unwrap();
+        }
+        let phone = target.join("aarch64-linux-android/release/build/old");
+        fs::create_dir_all(&phone).unwrap();
+        let lock = target.join("debug/.cargo-lock");
+        let build = fs::File::open(&lock).unwrap();
+        build.lock().unwrap();
+        // The scan saw no build. This one started later.
+        let outcome = nuke(&[item(whole(&target))], &mut |_| {});
+        assert_eq!(outcome.errors, ["test item: it stays, a build runs in it"]);
+        assert!(deps.join("0/old-0.o").exists() && phone.exists());
+        let forced = item(whole(&target)).in_use(Some("cargo uses it".to_owned()));
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let outcome = std::thread::scope(|scope| {
+            // The build goes on and makes its folders again.
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = fs::create_dir_all(deps.join("0"));
+                    let _ = fs::write(deps.join("0/new.o"), b"new");
+                }
+            });
+            let outcome = nuke(&[forced], &mut |_| {});
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            outcome
+        });
+        assert_eq!(
+            (outcome.deleted, outcome.errors.len()),
+            (1, 0),
+            "{outcome:?}"
+        );
+        assert!(!deps.join("0/old-0.o").exists() && !deps.join("1").exists());
+        assert!(!phone.exists() && !target.join("tmp").exists());
+        assert!(!target.join(build_folder::SET_ASIDE).exists());
+        // The next build waits for this lock, so it must be the same file.
+        let (held, now) = (build.metadata().unwrap(), fs::metadata(&lock).unwrap());
+        assert_eq!(held.ino(), now.ino());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_lies_beside_the_builds_goes_alone() {
+        let dir = scratch("beside");
+        let target = dir.join("target");
+        crate::rules::tests::cargo_output(&target);
+        fs::write(dir.join("Cargo.toml"), b"[package]").unwrap();
+        for folder in ["debug/deps", "verified/run", "notes"] {
+            fs::create_dir_all(target.join(folder)).unwrap();
+            fs::write(target.join(folder).join("file"), b"x").unwrap();
+        }
+        let build = item(Action::RemoveBuild {
+            folder: target.clone(),
+            parts: build_folder::parts(&target).unwrap().made,
+        });
+        let outcome = nuke(&[build], &mut |_| {});
+        assert_eq!(
+            (outcome.deleted, outcome.errors.len()),
+            (1, 0),
+            "{outcome:?}"
+        );
+        assert!(!target.join("debug/deps").exists());
+        assert!(target.join("verified/run/file").exists() && target.join("notes/file").exists());
+        let result = item(Action::RemoveBeside {
+            folder: target.clone(),
+            paths: vec![target.join("verified")],
+        });
+        let outcome = nuke(&[result], &mut |_| {});
+        assert_eq!(
+            (outcome.deleted, outcome.errors.len()),
+            (1, 0),
+            "{outcome:?}"
+        );
+        assert!(!target.join("verified").exists() && target.join("notes/file").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

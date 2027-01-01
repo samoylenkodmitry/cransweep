@@ -38,6 +38,7 @@ fn write(out: &mut impl Write) -> io::Result<()> {
             let busy = item
                 .busy
                 .map(|busy| format!("  [stays: {busy}]"))
+                .or(item.in_use.map(|used| format!("  [in use: {used}]")))
                 .unwrap_or_else(|| {
                     if item.optional {
                         "  [no tick]".to_owned()

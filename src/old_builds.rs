@@ -7,22 +7,16 @@
 //! 1.100. It removes none of them. The tool `cargo-seed` prunes by the same
 //! limits.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::build_folder::{Aside, LOCKS, SET_ASIDE, profiles};
 use crate::fsutil::{self, Process};
 use crate::nuke::ParentDate;
-
-/// Cargo holds these files locked while it builds. A profile, such as
-/// `debug`, has them.
-const LOCKS: [&str; 3] = [".cargo-build-lock", ".cargo-artifact-lock", ".cargo-lock"];
-/// What goes is renamed into this folder of the target first. A build that
-/// starts then waits for the renames and not for the delete.
-pub(crate) const SET_ASIDE: &str = "cransweep-old-builds";
 
 const STATE_KEEPS: Duration = Duration::from_secs(3_600);
 /// Two builds of the same crate that lie closer together can both be in use,
@@ -41,24 +35,6 @@ pub(crate) struct Old {
 /// Whether `folder` is a target folder where Cargo built something.
 pub(crate) fn is_target(folder: &Path) -> bool {
     !profiles(folder).is_empty()
-}
-
-fn is_profile(dir: &Path) -> bool {
-    LOCKS.iter().any(|lock| dir.join(lock).is_file())
-}
-
-// `<target>/<profile>` and `<target>/<platform>/<profile>`.
-fn profiles(target: &Path) -> Vec<PathBuf> {
-    fsutil::subdirs(target)
-        .into_iter()
-        .flat_map(|dir| match is_profile(&dir) {
-            true => vec![dir],
-            false => fsutil::subdirs(&dir)
-                .into_iter()
-                .filter(|dir| is_profile(dir))
-                .collect(),
-        })
-        .collect()
 }
 
 struct Unit {
@@ -203,31 +179,21 @@ fn set_aside_within(
     patience: Duration,
 ) -> Result<PathBuf, String> {
     let failed = |error: io::Error| format!("{}: {error}", fsutil::tilde(target));
-    let aside = target.join(SET_ASIDE);
     // The folders around the moved ones keep their dates: a delete is no work
     // in a worktree.
-    let _date = ParentDate::keep(&aside);
+    let _date = ParentDate::keep(&target.join(SET_ASIDE));
     let _locks = wait_for_lock(target, patience)
         .ok_or_else(|| "it stays, a build runs in it all the time".to_owned())?;
     let old = find(target, now);
-    // The rest of a delete that something stopped is there already.
-    fs::create_dir_all(&aside).map_err(failed)?;
-    let taken: HashSet<String> = fsutil::subdirs(&aside)
-        .iter()
-        .map(|path| fsutil::name(path))
-        .collect();
-    let mut names = (0u64..)
-        .map(|at| at.to_string())
-        .filter(|name| !taken.contains(name));
+    let mut aside = Aside::open(target).map_err(failed)?;
     for path in &old.paths {
         if in_use(path, processes) {
             continue;
         }
         let _date = ParentDate::keep(path);
-        let name = names.next().unwrap_or_default();
-        fs::rename(path, aside.join(name)).map_err(failed)?;
+        aside.take(path).map_err(failed)?;
     }
-    Ok(aside)
+    Ok(aside.path)
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use crate::build_folder::{self, Parts};
 use crate::checkout::{self, Kind, Progress};
 use crate::disks;
 use crate::files;
@@ -812,6 +813,9 @@ impl Tree {
                 let kind = build_kind(&dir, &child_name)
                     .or_else(|| is_cargo_output(&child).then_some(CARGO_OUTPUT));
                 if let Some(kind) = kind {
+                    if [CARGO_TARGET, CARGO_OUTPUT].contains(&kind) {
+                        add_builds_beside(&child, mounts, &mut builds);
+                    }
                     builds.push(Build {
                         folder: child,
                         project: dir.clone(),
@@ -950,12 +954,11 @@ pub(crate) fn disk_build_rows(env: &Env, folders: &[PathBuf]) -> Vec<Item> {
     build_rows(env, files::BUILDS, &builds.iter().collect::<Vec<_>>())
         .into_iter()
         .map(|item| {
-            let folder = item.paths[0].clone();
-            let ci = used_by_ci(env, &folder);
-            Item {
-                action: Action::RemoveBuild { path: folder },
-                ..item.busy(ci)
-            }
+            let ci = item
+                .action
+                .build_folder()
+                .and_then(|folder| used_by_ci(env, folder));
+            item.in_use(ci)
         })
         .collect()
 }
@@ -977,6 +980,7 @@ fn used_by_ci(env: &Env, folder: &Path) -> Option<String> {
 }
 
 fn build_rows(env: &Env, rule: &str, builds: &[&Build]) -> Vec<Item> {
+    let folders: Vec<&Path> = builds.iter().map(|build| build.folder.as_path()).collect();
     fsutil::parallel(builds, |build| {
         let Build {
             folder,
@@ -986,53 +990,132 @@ fn build_rows(env: &Env, rule: &str, builds: &[&Build]) -> Vec<Item> {
         } = build;
         let state = git_state(project, &name(folder));
         if state == GitState::Tracked {
-            return None;
+            return Vec::new();
         }
         let editor =
             (*kind == GODOT_IMPORTS && env.running("Godot")).then(|| "Godot is running".to_owned());
-        let item = Item::new(
-            rule,
-            &folder.to_string_lossy(),
-            // The folder above such output is often no project.
-            if *kind == CARGO_OUTPUT && name(folder) != "target" {
-                format!("{}  {kind}", name(folder))
-            } else {
-                format!("{}  {kind}", name(project))
-            },
-            Action::Remove(vec![folder.clone()]),
-        )
-        .with_detail(tilde(folder))
-        .busy(editor)
-        .busy(env.used_by(folder));
-        Some(if *kind == NPM_PACKAGES {
-            item.optional(true)
-                .with_note("The project needs an install by its package manager afterwards.")
-        } else if let Some(other) = [CARGO_TARGET, CARGO_OUTPUT]
+        // The folder above such output is often no project.
+        let owner = if *kind == CARGO_OUTPUT && name(folder) != "target" {
+            name(folder)
+        } else {
+            name(project)
+        };
+        let parts = [CARGO_TARGET, CARGO_OUTPUT]
             .contains(kind)
-            .then(|| not_from_cargo(folder))
-            .flatten()
-        {
-            item.optional(true)
-                .with_note(format!("It also holds {other}, which Cargo does not make."))
+            .then(|| build_folder::parts(folder));
+        let reason = if matches!(parts, Some(Err(_))) {
+            Some("It also holds files that Cransweep can't read.")
+        } else if *kind == NPM_PACKAGES {
+            Some("The project needs an install by its package manager afterwards.")
         } else if *kind == CARGO_OUTPUT && !project.join("Cargo.toml").is_file() {
             // Such as the build of a test run in a folder with its results.
-            item.optional(true)
-                .with_note("It is outside its project. A new build can differ from this one.")
+            Some("It is outside its project. A new build can differ from this one.")
         } else if *in_git && state != GitState::Ignored {
-            item.optional(true)
-                .with_note("Git does not ignore this folder, so it can hold source files.")
+            Some("Git does not ignore this folder, so it can hold source files.")
         } else if !in_git {
             // Such as the copy of a project that a test run kept.
-            item.optional(true).with_note(
-                "The project is in no git checkout. A new build can differ from this one.",
-            )
+            Some("The project is in no git checkout. A new build can differ from this one.")
         } else {
-            item
-        })
+            None
+        };
+        let Parts { made, other } = parts.and_then(Result::ok).unwrap_or_default();
+        let stays = match other.as_slice() {
+            [] => None,
+            [only] => Some(format!("{} stays, as Cargo did not make it.", name(only))),
+            [first, rest @ ..] => Some(format!(
+                "{} and {} more stay, as Cargo did not make them.",
+                name(first),
+                rest.len()
+            )),
+        };
+        let whole = other.is_empty();
+        let mut output = Item::new(
+            rule,
+            &folder.to_string_lossy(),
+            format!("{owner}  {kind}"),
+            Action::RemoveBuild {
+                folder: folder.clone(),
+                parts: if whole { vec![folder.clone()] } else { made },
+            },
+        )
+        .with_detail(tilde(folder))
+        .in_use(editor)
+        .in_use(env.used_by(folder))
+        .optional(reason.is_some());
+        let notes: Vec<&str> = reason.into_iter().chain(stays.as_deref()).collect();
+        if !notes.is_empty() {
+            output.note = Some(notes.join(" "));
+        }
+        // What lies beside the output has a row of its own, as no build makes
+        // it again.
+        let beside = other.into_iter().filter_map(|path| {
+            let paths = build_folder::without(&path, &folders);
+            let inner = folders
+                .iter()
+                .filter(|folder| folder.starts_with(&path))
+                .count();
+            let note = match inner {
+                0 => String::new(),
+                1 => " The build folder in it has its own row.".to_owned(),
+                count => format!(" The {count} build folders in it have their own rows."),
+            };
+            if paths.is_empty() {
+                return None;
+            }
+            let inside = path.strip_prefix(folder).unwrap_or(&path);
+            let label = format!("{owner}  {} in {}", inside.display(), name(folder));
+            let used = env.used_by(&path);
+            Item::new(
+                rule,
+                &path.to_string_lossy(),
+                label,
+                Action::RemoveBeside {
+                    folder: folder.clone(),
+                    paths,
+                },
+            )
+            .with_detail(tilde(&path))
+            .in_use(used)
+            .optional(true)
+            .with_note(format!(
+                "Cargo did not make it, so no build makes it again.{note}"
+            ))
+            .into()
+        });
+        let output = (whole || !output.paths.is_empty()).then_some(output);
+        output.into_iter().chain(beside).collect()
     })
     .into_iter()
     .flatten()
     .collect()
+}
+
+// Adds the build folders in what lies beside the output in the Cargo target
+// folder `target`, such as those of test runs that keep their results there.
+fn add_builds_beside(target: &Path, mounts: &HashSet<PathBuf>, builds: &mut Vec<Build>) {
+    let Parts { other, .. } = build_folder::parts(target).unwrap_or_default();
+    let mut stack: Vec<(PathBuf, usize)> = other.into_iter().map(|path| (path, 0)).collect();
+    while let Some((folder, depth)) = stack.pop() {
+        let plain = fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir());
+        if !plain || mounts.contains(&folder) || SKIP_ANYWHERE.contains(&name(&folder).as_str()) {
+            continue;
+        }
+        if let (Some(kind), Some(project)) = (build_output(&folder), folder.parent()) {
+            if [CARGO_TARGET, CARGO_OUTPUT].contains(&kind) {
+                add_builds_beside(&folder, mounts, builds);
+            }
+            builds.push(Build {
+                project: project.to_path_buf(),
+                folder,
+                kind,
+                // Git ignores the project with the target folder around it.
+                in_git: false,
+            });
+        } else if depth + 1 < MAX_DEPTH {
+            let folders = subdirs(&folder).into_iter();
+            stack.extend(folders.map(|folder| (folder, depth + 1)));
+        }
+    }
 }
 
 /// The kind of build output that `folder` holds, when it is a folder with some.
@@ -1083,43 +1166,23 @@ pub fn build_kind(parent: &Path, child: &str) -> Option<&'static str> {
 
 /// Whether Cargo writes its output to `folder`, whatever its name is, such as
 /// the folder in `CARGO_TARGET_DIR`. Cargo puts both files in a target folder
-/// that it makes. It makes no tag in a folder that was there before.
+/// that it makes. It makes no tag in a folder that was there before. Such a
+/// folder can belong to the person, so nothing but the output can be in it.
 pub(crate) fn is_cargo_output(folder: &Path) -> bool {
-    folder.join(".rustc_info.json").is_file()
-        && fs::read_to_string(folder.join("CACHEDIR.TAG")).is_ok_and(|tag| {
+    if !folder.join(".rustc_info.json").is_file() {
+        return false;
+    }
+    match fs::read_to_string(folder.join("CACHEDIR.TAG")) {
+        Ok(tag) => {
             tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55")
                 && tag.contains("created by cargo")
-        })
-}
-
-// The first entry of a Cargo target folder that Cargo does not make.
-fn not_from_cargo(folder: &Path) -> Option<String> {
-    let mut entries: Vec<_> = match fs::read_dir(folder) {
-        Ok(entries) => entries.flatten().collect(),
-        Err(_) => return Some("files that Cransweep can't read".to_owned()),
-    };
-    entries.sort_by_key(|entry| entry.file_name());
-    entries.into_iter().find_map(|entry| {
-        let path = entry.path();
-        let entry_name = name(&path);
-        let from_cargo = match entry_name.as_str() {
-            "CACHEDIR.TAG"
-            | ".rustc_info.json"
-            | ".rustdoc_fingerprint.json"
-            | ".future-incompat-report.json"
-            | ".DS_Store" => true,
-            "doc" | "package" | "tmp" | "cargo-timings" | "debug" | "release" => path.is_dir(),
-            // The files that the build of a Cranpose app makes, and the rest of
-            // a delete that something stopped.
-            "cranpose" | old_builds::SET_ASIDE => path.is_dir(),
-            // The folder of a profile, such as `debug`.
-            _ if path.join(".cargo-lock").is_file() => true,
-            // The folder of a target platform holds profiles.
-            _ if path.join("CACHEDIR.TAG").is_file() => return not_from_cargo(&path),
-            _ => false,
-        };
-        (!from_cargo).then_some(entry_name)
-    })
+        }
+        Err(error) => {
+            error.kind() == std::io::ErrorKind::NotFound
+                && old_builds::is_target(folder)
+                && build_folder::parts(folder).is_ok_and(|parts| parts.other.is_empty())
+        }
+    }
 }
 
 // What git says about a folder with the name of build output.
@@ -3044,7 +3107,7 @@ pub(crate) mod tests {
         let fixture = Fixture::new("builds-git");
         let copy = fixture.root.join("code/evidence");
         for project in [&fixture.repo, &copy] {
-            fs::create_dir_all(project.join("target")).unwrap();
+            fs::create_dir_all(project.join("target/debug")).unwrap();
             fs::write(project.join("Cargo.toml"), b"[package]\n").unwrap();
         }
         let items = builds(&env(&fixture.root, vec![process("zsh", None)]));
@@ -3087,7 +3150,9 @@ pub(crate) mod tests {
         let old = old_builds::tests::busy_target(&target);
         let command = format!("rustc --out-dir {}/debug/build", target.display());
         let env = env(&fixture.root, vec![process(&command, None)]);
-        assert!(builds(&env)[0].busy.is_some());
+        let row = &builds(&env)[0];
+        assert_eq!(row.in_use.as_deref(), Some("rustc uses it"));
+        assert!(row.busy.is_none() && !row.optional);
         let items = old_builds_in_targets(&env);
         assert_eq!(items.len(), 1, "{items:#?}");
         let item = by_label(&items, "app  old builds");
@@ -3099,11 +3164,63 @@ pub(crate) mod tests {
             "{note}"
         );
         assert!(old.iter().all(|path| path.exists()));
-        // Results that a test run keeps beside the builds can have no copy.
-        assert!(!builds(&env)[0].optional);
+    }
+
+    #[test]
+    fn results_beside_the_builds_have_their_own_rows() {
+        let fixture = Fixture::new("beside-builds");
+        let target = fixture.repo.join("target");
+        fs::write(fixture.repo.join("Cargo.toml"), b"[package]\n").unwrap();
+        cargo_output(&target);
         fs::create_dir_all(target.join("verified")).unwrap();
-        let rows = builds(&env);
-        assert!(rows[0].optional && rows[0].note.as_deref().unwrap().contains("verified"));
+        fs::write(target.join("aarch64-linux-android/notes.md"), b"mine").unwrap();
+        let command = format!("tool {}/verified/run", target.display());
+        let rows = builds(&env(&fixture.root, vec![process(&command, None)]));
+        assert_eq!(rows.len(), 3, "{rows:#?}");
+        // Results can have no copy, so they stay when the builds go.
+        let row = by_label(&rows, "app  Cargo target");
+        assert!(!row.optional);
+        let parts = ["aarch64-linux-android/release", "debug", "tmp"];
+        assert_eq!(row.paths, parts.map(|part| target.join(part)));
+        let note = row.note.as_deref().unwrap();
+        assert_eq!(
+            note,
+            "notes.md and 1 more stay, as Cargo did not make them."
+        );
+        let notes = by_label(&rows, "app  aarch64-linux-android/notes.md in target");
+        assert_eq!((notes.optional, &notes.in_use), (true, &None));
+        let results = by_label(&rows, "app  verified in target");
+        assert_eq!(results.in_use.as_deref(), Some("tool uses it"));
+        assert_eq!(results.paths, [target.join("verified")]);
+        assert!(results.optional);
+        // The build folders of a test run have their own rows, and its results
+        // can stay without them.
+        let run = target.join("verified/run");
+        cargo_output(&run.join("host"));
+        fs::remove_file(run.join("host/CACHEDIR.TAG")).unwrap();
+        cargo_output(&run.join("app/target"));
+        fs::write(run.join("app/Cargo.toml"), b"[package]\n").unwrap();
+        fs::write(run.join("report.md"), b"passed").unwrap();
+        let rows = builds(&env(&fixture.root, vec![process("zsh", None)]));
+        assert_eq!(rows.len(), 5, "{rows:#?}");
+        for label in ["host  Cargo output", "app  Cargo target"] {
+            let mut found = rows.iter().filter(|row| row.label == label);
+            assert!(found.any(|row| row.optional && row.paths[0].starts_with(&run)));
+        }
+        let results = by_label(&rows, "app  verified in target");
+        assert_eq!(
+            results.paths,
+            [run.join("app/Cargo.toml"), run.join("report.md")]
+        );
+        let note = results.note.as_deref().unwrap();
+        assert!(note.ends_with("The 2 build folders in it have their own rows."));
+        fs::remove_dir_all(&run).unwrap();
+        // Without output of Cargo there is no row for it.
+        for folder in ["aarch64-linux-android", "debug", "tmp"] {
+            fs::remove_dir_all(target.join(folder)).unwrap();
+        }
+        let rows = builds(&env(&fixture.root, vec![process("zsh", None)]));
+        assert_eq!(rows.len(), 1, "{rows:#?}");
     }
 
     #[test]
@@ -3128,21 +3245,25 @@ pub(crate) mod tests {
         )
         .unwrap();
         fs::write(code.join("mixed/aarch64-linux-android/notes.md"), b"mine").unwrap();
-        // The tag of another tool, and Cargo's file without a tag.
+        // The tag of another tool. Then two folders that were there before
+        // Cargo wrote into them. One holds only its output.
         cargo_output(&code.join("cache"));
         fs::write(
             code.join("cache/CACHEDIR.TAG"),
             b"Signature: 8a477f597d28d172789f06886806bc55\n",
         )
         .unwrap();
-        cargo_output(&code.join("untagged"));
-        fs::remove_file(code.join("untagged/CACHEDIR.TAG")).unwrap();
+        for folder in ["untagged", "of-the-person"] {
+            cargo_output(&code.join(folder));
+            fs::remove_file(code.join(folder).join("CACHEDIR.TAG")).unwrap();
+        }
+        fs::write(code.join("of-the-person/notes.md"), b"mine").unwrap();
 
         let items = builds(&env(&fixture.root, vec![process("zsh", None)]));
-        assert_eq!(items.len(), 5, "{items:#?}");
+        assert_eq!(items.len(), 7, "{items:#?}");
         let of = |label: &str| {
             let item = by_label(&items, label);
-            assert_eq!(item.busy, None);
+            assert_eq!(item.held(), None);
             (item.optional, item.note.clone().unwrap_or_default())
         };
         assert_eq!(of("target-linux  Cargo output"), (false, String::new()));
@@ -3150,6 +3271,7 @@ pub(crate) mod tests {
             "host  Cargo output",
             "ui-target  Cargo output",
             "moved  Cargo output",
+            "untagged  Cargo output",
         ] {
             let (optional, note) = of(label);
             assert!(optional && note.starts_with("It is outside its project"));
@@ -3161,7 +3283,7 @@ pub(crate) mod tests {
         let items = builds(&env(&fixture.root, vec![process(&command, None)]));
         assert!(
             by_label(&items, "target-linux  Cargo output")
-                .busy
+                .in_use
                 .is_some()
         );
     }
@@ -3186,15 +3308,17 @@ pub(crate) mod tests {
             rows
         };
         let busy = |command: &str| {
-            let state = |item: Item| item.busy.unwrap_or_default();
+            let state = |item: Item| item.in_use.unwrap_or_default();
             rows(command).into_iter().map(state).collect::<Vec<_>>()
         };
         let items = rows("zsh");
-        assert!(items.iter().all(|item| item.busy.is_none()), "{items:#?}");
+        assert!(items.iter().all(|item| item.held().is_none()), "{items:#?}");
         // Only the output that git ignores in a checkout has a tick.
         let ticks: Vec<bool> = items.iter().map(|item| !item.optional).collect();
         assert_eq!(ticks, [true, false, false]);
-        assert_eq!(items[0].action, Action::RemoveBuild { path: checkout });
+        let parts = vec![checkout.clone()];
+        let folder = checkout;
+        assert_eq!(items[0].action, Action::RemoveBuild { folder, parts });
         assert!(items[0].id.starts_with("disk-builds:"));
         let worker = format!("{}/bin/Runner.Worker spawnclient", runner.display());
         assert_eq!(
