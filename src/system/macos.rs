@@ -1,5 +1,6 @@
 //! macOS.
 
+use std::collections::HashSet;
 use std::fs;
 use std::os::darwin::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use crate::fsutil::{Process, output};
+use crate::programs::{Program, Swap};
 
 /// What the window calls this computer.
 pub const COMPUTER: &str = "Mac";
@@ -88,6 +90,189 @@ pub fn processes(now: SystemTime) -> Vec<Process> {
             })
         })
         .collect()
+}
+
+/// The programs that run now, read from `ps`, which also tells those of other
+/// users.
+pub fn programs() -> Vec<Program> {
+    let Some(text) = output(
+        "ps",
+        &["-axww", "-o", "pid=,ppid=,uid=,etime=,time=,rss=,command="],
+    ) else {
+        return Vec::new();
+    };
+    // SAFETY: the call only returns a number.
+    let me = unsafe { libc::geteuid() };
+    text.lines()
+        .filter_map(|line| {
+            let mut rest = line.trim_start();
+            let mut next = || {
+                let (word, after) = rest.split_once(' ')?;
+                rest = after.trim_start();
+                Some(word)
+            };
+            let pid = next()?.parse().ok()?;
+            let parent = next()?.parse().ok()?;
+            let own = next()?.parse::<libc::uid_t>().ok()? == me;
+            let runs = Duration::from_secs(elapsed_seconds(next()?)?);
+            let cpu = processor_time(next()?)?;
+            let resident = next()?.parse::<u64>().ok()? * 1024;
+            let command = rest.trim_end().to_owned();
+            let about = own.then(|| about(pid)).flatten();
+            let file = program_file(pid);
+            // The call fails like this only when the file has no name any more.
+            let file_gone = about.is_some()
+                && file.is_none()
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+            let name = match (&file, &about) {
+                (Some(file), _) => crate::fsutil::name(file),
+                (None, Some(about)) => text_of(&about.pbi_name),
+                (None, None) => command.rsplit('/').next().unwrap_or(&command).to_owned(),
+            };
+            let system = file.as_ref().is_some_and(|file| {
+                ["/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/"]
+                    .iter()
+                    .any(|folder| file.starts_with(folder))
+            });
+            Some(Program {
+                pid,
+                parent,
+                started: about.as_ref().map(start_of),
+                runs,
+                cpu,
+                memory: footprint(pid).unwrap_or(resident),
+                name,
+                command,
+                own,
+                system,
+                file_gone,
+            })
+        })
+        .collect()
+}
+
+/// When the program `pid` of this user started, while it runs.
+pub fn started(pid: u32) -> Option<u64> {
+    about(pid).as_ref().map(start_of)
+}
+
+/// The programs that launchd started and looks after.
+pub fn services() -> Option<HashSet<u32>> {
+    let text = output("launchctl", &["list"])?;
+    let pids: HashSet<u32> = text
+        .lines()
+        .filter_map(|line| line.split('\t').next()?.parse().ok())
+        .collect();
+    (!pids.is_empty()).then_some(pids)
+}
+
+/// The memory of this computer.
+pub fn memory() -> u64 {
+    number(c"hw.memsize").unwrap_or_default()
+}
+
+/// The swap files. macOS makes them as it needs them and deletes them at a
+/// restart.
+pub fn swap(now: SystemTime) -> Option<Swap> {
+    let usage: libc::xsw_usage = value(c"vm.swapusage")?;
+    let boot: libc::timeval = value(c"kern.boottime")?;
+    let boot = SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(boot.tv_sec).ok()?);
+    Some(Swap {
+        bytes: usage.xsu_total,
+        runs: now.duration_since(boot).unwrap_or_default(),
+    })
+}
+
+/// How the person gets rid of the load of a program of the system.
+pub fn fresh_start(name: &str) -> Option<&'static str> {
+    (name == "fseventsd").then_some(
+        "It tells other programs about changed files and can grow for weeks. In Terminal, \
+         sudo killall fseventsd ends it, then macOS starts a fresh one.",
+    )
+}
+
+// What the kernel tells of the process `pid` of this user. An ended process
+// that its parent did not ask about yet counts as gone.
+fn about(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` has room for the `size` bytes that the call may fill.
+    let filled = unsafe {
+        libc::proc_pidinfo(
+            libc::pid_t::try_from(pid).ok()?,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if filled != size {
+        return None;
+    }
+    // SAFETY: the call filled the whole structure, which holds only numbers.
+    let info = unsafe { info.assume_init() };
+    (info.pbi_status != libc::SZOMB).then_some(info)
+}
+
+fn start_of(info: &libc::proc_bsdinfo) -> u64 {
+    info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+}
+
+fn text_of(letters: &[libc::c_char]) -> String {
+    let bytes: Vec<u8> = letters
+        .iter()
+        .map(|letter| *letter as u8)
+        .take_while(|letter| *letter != 0)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+// The memory of a process as Activity Monitor shows it, with the part that is
+// compressed or in swap. macOS tells it for processes of this user only.
+fn footprint(pid: u32) -> Option<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    // SAFETY: `usage` has room for the structure of this version.
+    let status = unsafe {
+        libc::proc_pid_rusage(
+            libc::c_int::try_from(pid).ok()?,
+            libc::RUSAGE_INFO_V4,
+            usage.as_mut_ptr().cast(),
+        )
+    };
+    // SAFETY: the structure holds only numbers and was zeroed before the call.
+    (status == 0).then(|| unsafe { usage.assume_init() }.ri_phys_footprint)
+}
+
+fn number(name: &std::ffi::CStr) -> Option<u64> {
+    value(name)
+}
+
+// The value `name` of the kernel, when it has the size of a `T`. Each `T` here
+// is made of numbers only.
+fn value<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
+    let mut value = std::mem::MaybeUninit::<T>::zeroed();
+    let mut size = size_of::<T>();
+    // SAFETY: `value` has room for `size` bytes, and the call writes no more.
+    let status = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // SAFETY: the call filled the whole value, which is made of numbers.
+    (status == 0 && size == size_of::<T>()).then(|| unsafe { value.assume_init() })
+}
+
+// `ps` writes processor time as minutes:seconds.hundredths.
+fn processor_time(text: &str) -> Option<Duration> {
+    let mut seconds = 0f64;
+    for part in text.split(':') {
+        seconds = seconds * 60.0 + part.parse::<f64>().ok()?;
+    }
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 // `ps` writes elapsed time as [[dd-]hh:]mm:ss.
@@ -260,5 +445,26 @@ pub fn leave_the_cloud() {
     // SAFETY: the call takes three numbers and changes only this thread.
     if unsafe { setiopolicy_np(MATERIALIZE, THREAD, OFF) } != 0 {
         log::warn!("cransweep: a walk can wait for iCloud");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_times_of_ps_have_their_seconds() {
+        assert_eq!(elapsed_seconds("14-11:41:50"), Some(1_251_710));
+        assert_eq!(elapsed_seconds("01:05"), Some(65));
+        let minutes = processor_time("1443:18.69").unwrap();
+        assert_eq!(minutes.as_millis(), 86_598_690);
+        assert_eq!(processor_time("x"), None);
+    }
+
+    #[test]
+    fn the_kernel_tells_the_memory_and_the_swap() {
+        assert!(memory() > 1_000_000_000);
+        let swap = swap(SystemTime::now()).unwrap();
+        assert!(!swap.runs.is_zero());
     }
 }

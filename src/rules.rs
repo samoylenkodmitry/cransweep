@@ -17,6 +17,7 @@ use crate::model::{Action, Category, Item, Line};
 use crate::nuke;
 use crate::old_builds;
 use crate::patch;
+use crate::programs;
 use crate::repeats::{self, ProjectCopy, Series};
 use crate::system;
 
@@ -325,6 +326,17 @@ impl Rule {
         self.category == Category::Files
     }
 
+    /// Whether the items are programs that run. A delete stops them and frees no
+    /// disk space.
+    pub fn programs(&self) -> bool {
+        self.category == Category::Programs
+    }
+
+    /// Whether the person ticks each item by itself.
+    pub fn one_by_one(&self) -> bool {
+        self.files() || self.programs()
+    }
+
     /// Whether the walk of the rule runs beside the other rules: it can need
     /// minutes.
     pub fn beside(&self) -> bool {
@@ -358,7 +370,11 @@ impl Rule {
             }
         };
         items.retain(|item| item.bytes >= self.min_bytes);
-        items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.label.cmp(&b.label)));
+        items.sort_by(|a, b| {
+            (b.bytes, b.memory)
+                .cmp(&(a.bytes, a.memory))
+                .then_with(|| a.label.cmp(&b.label))
+        });
         items
     }
 }
@@ -651,6 +667,32 @@ pub const RULES: &[Rule] = &[
         min_bytes: MB,
         asks_git: false,
         find: android,
+    },
+    Rule {
+        id: programs::LEFT,
+        title: "Leftover programs",
+        category: Category::Programs,
+        icon: icons::GHOST,
+        about: "Programs that still run although their file is gone. What started them has ended \
+                too. Some crash and start again all the time. One can hold work that it did not \
+                save, such as a text editor, so none has a tick.",
+        keeps: Keeps::Nothing,
+        min_bytes: 0,
+        asks_git: false,
+        find: programs::leftovers,
+    },
+    Rule {
+        id: programs::HUNGRY,
+        title: "Hungry programs",
+        category: Category::Programs,
+        icon: icons::CHIP,
+        about: "Programs that run for more than an hour and keep a processor core busy or hold \
+                much of the memory. One can do real work for you, so none has a tick. Those of \
+                the system stay. Cransweep only tells you about them.",
+        keeps: Keeps::Nothing,
+        min_bytes: 0,
+        asks_git: false,
+        find: programs::hungry,
     },
     Rule {
         id: files::AT_HOME,

@@ -1,10 +1,10 @@
 [package]
 name = "cransweep"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0 OR MIT"
-description = "Finds the disk trash that comes back on a Mac or a Linux computer and deletes it on request"
+description = "Finds disk trash and leftover programs on a Mac or a Linux computer and removes them on request"
 publish = false
 
 [dependencies]
@@ -51,6 +51,12 @@ required-features = ["desktop", "renderer-wgpu", "robot"]
 [[test]]
 name = "force_robot"
 path = "tests/robots/force.rs"
+harness = false
+required-features = ["desktop", "renderer-wgpu", "robot"]
+
+[[test]]
+name = "programs_robot"
+path = "tests/robots/programs.rs"
 harness = false
 required-features = ["desktop", "renderer-wgpu", "robot"]
 

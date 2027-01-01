@@ -17,11 +17,12 @@ pub enum Category {
     Android,
     Toolchains,
     Browsers,
+    Programs,
     Files,
 }
 
 impl Category {
-    pub const ALL: [Category; 10] = [
+    pub const ALL: [Category; 11] = [
         Category::Builds,
         Category::Checkouts,
         Category::Caches,
@@ -31,6 +32,7 @@ impl Category {
         Category::Android,
         Category::Toolchains,
         Category::Browsers,
+        Category::Programs,
         Category::Files,
     ];
 
@@ -45,6 +47,7 @@ impl Category {
             Category::Android => "Android",
             Category::Toolchains => "Toolchains",
             Category::Browsers => "Browsers",
+            Category::Programs => "Programs",
             Category::Files => "Big files",
         }
     }
@@ -125,6 +128,9 @@ pub enum Action {
     /// Runs a program with its arguments: the tool that owns the data
     /// deletes it, so its own records stay right.
     Run(Vec<String>),
+    /// Asks the program `pid` to quit when it is still the one that started at
+    /// `started`.
+    Stop { pid: u32, started: u64 },
 }
 
 impl Action {
@@ -150,6 +156,9 @@ pub struct Item {
     /// The paths whose size the item reports.
     pub paths: Vec<PathBuf>,
     pub bytes: u64,
+    /// The memory of the program that the item stands for. It is no disk
+    /// space, so `bytes` is 0 then.
+    pub memory: u64,
     /// The newest change under the paths.
     pub newest: Option<SystemTime>,
     /// Why the item can't be deleted now, when it can't.
@@ -181,7 +190,7 @@ impl Item {
             | Action::RemoveClone { path, .. }
             | Action::RemoveFile { path, .. } => vec![path.clone()],
             // The size is not that of the folder.
-            Action::RemoveOldBuilds { .. } | Action::Run(_) => Vec::new(),
+            Action::RemoveOldBuilds { .. } | Action::Run(_) | Action::Stop { .. } => Vec::new(),
         };
         let detail = paths
             .first()
@@ -193,6 +202,7 @@ impl Item {
             detail,
             paths,
             bytes: 0,
+            memory: 0,
             newest: None,
             busy: None,
             in_use: None,

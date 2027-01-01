@@ -2,7 +2,8 @@
 //! Linux computer and deletes it when asked. Build folders, caches, old checkouts, agent worktrees, CI
 //! caches, old toolchains and browser copies each have a rule; the window shows what
 //! each rule found, how its size changed over the scans and what came back
-//! after the last delete.
+//! after the last delete. It also finds programs that nobody needs any more and
+//! those that use too much, and asks them to quit.
 
 pub mod age;
 mod build_folder;
@@ -17,6 +18,7 @@ pub mod model;
 pub mod nuke;
 mod old_builds;
 pub mod patch;
+pub mod programs;
 pub mod repeats;
 pub mod rules;
 pub mod store;
