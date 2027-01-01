@@ -247,9 +247,14 @@ fn remove_build(
         failures.push("it stays, it is no build folder any more".to_owned());
         return;
     }
+    let output = matches!(item.action, Action::RemoveBuild { .. });
     let forced = item.in_use.is_some();
     let start = Instant::now();
     let locks = loop {
+        // A build has nothing to do with what lies beside its output.
+        if !output {
+            break Vec::new();
+        }
         let (locks, running) = build_folder::free_locks(folder);
         if !running || forced {
             break locks;
@@ -1112,6 +1117,9 @@ mod tests {
             folder: target.clone(),
             paths: vec![target.join("verified")],
         });
+        // A build that runs in the folder has nothing to do with the results.
+        let build = fs::File::open(target.join("debug/.cargo-lock")).unwrap();
+        build.lock().unwrap();
         let outcome = nuke(&[result], &mut |_| {});
         assert_eq!(
             (outcome.deleted, outcome.errors.len()),
