@@ -404,10 +404,11 @@ pub const RULES: &[Rule] = &[
         category: Category::Builds,
         icon: icons::HISTORY,
         about: "Cargo keeps a build of each crate for every change of its dependencies, flags or \
-                compiler and removes none. This finds those that a newer build replaced and the \
-                state for quick rebuilds that no build used for an hour. It also works in a \
-                folder where agents build now: a build waits for a moment. The next build of an \
-                old branch takes longer once.",
+                compiler and removes none. This finds those that a newer build replaced, after a \
+                day also those of another copy or version of the source, and the state for quick \
+                rebuilds that no build used for an hour. What a build of the last day links \
+                stays. It also works in a folder where agents build now: a build waits for a \
+                moment. The next build of an old branch takes longer once.",
         keeps: Keeps::Nothing,
         min_bytes: 100 * MB,
         asks_git: false,
