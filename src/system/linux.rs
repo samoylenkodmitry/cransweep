@@ -1,14 +1,15 @@
 //! Linux. The kernel tells the processes and their files in /proc, so no other
 //! program has to be there.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::disks::{self, Mount};
 use crate::fsutil::Process;
+use crate::programs::{Program, Swap};
 
 /// What the window calls this computer.
 pub const COMPUTER: &str = "computer";
@@ -101,6 +102,194 @@ pub fn processes(_now: SystemTime) -> Vec<Process> {
             })
         })
         .collect()
+}
+
+/// The programs that run now. Those of the kernel are left out.
+pub fn programs() -> Vec<Program> {
+    // SAFETY: both calls only return a number.
+    let (me, ticks) = unsafe { (libc::geteuid(), libc::sysconf(libc::_SC_CLK_TCK)) };
+    let ticks = u64::try_from(ticks).ok().filter(|ticks| *ticks > 0);
+    let (Some(ticks), Some(up)) = (ticks, uptime()) else {
+        return Vec::new();
+    };
+    let seconds = |count: u64| Duration::from_millis(count * 1_000 / ticks);
+    let space = fs::read_link("/proc/self/ns/mnt").ok();
+    pids()
+        .filter_map(|pid| {
+            let folder = PathBuf::from(format!("/proc/{pid}"));
+            let command = fs::read(folder.join("cmdline")).ok()?;
+            let command = String::from_utf8_lossy(&command)
+                .trim_end_matches('\0')
+                .replace('\0', " ");
+            if command.is_empty() {
+                return None;
+            }
+            let stat = Stat::read(pid)?;
+            let status = fs::read_to_string(folder.join("status")).ok()?;
+            let field = |name: &str| {
+                let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+                line.split_whitespace().next()?.parse::<u64>().ok()
+            };
+            let own = field("Uid:") == Some(u64::from(me));
+            let memory = match (field("RssAnon:"), field("VmSwap:")) {
+                (Some(own), swap) => own + swap.unwrap_or_default(),
+                (None, _) => field("VmRSS:").unwrap_or_default(),
+            };
+            let file = fs::read_link(folder.join("exe")).ok();
+            let (file, gone) = match &file {
+                Some(file) => match file
+                    .to_str()
+                    .and_then(|file| file.strip_suffix(" (deleted)"))
+                {
+                    Some(old) => (Some(PathBuf::from(old)), true),
+                    None => (Some(file.clone()), false),
+                },
+                None => (None, false),
+            };
+            // An update puts the new file at the same path, and the program is
+            // still installed then. A program in a container has other paths,
+            // and one from memory never had a file.
+            let file_gone = gone
+                && fs::read_link(folder.join("ns/mnt")).ok() == space
+                && file
+                    .as_ref()
+                    .is_some_and(|file| !file.starts_with("/memfd:") && !file.exists());
+            let name = file
+                .as_deref()
+                .map_or_else(|| stat.name.clone(), crate::fsutil::name);
+            let group = group(pid).unwrap_or_default();
+            let system = pid == 1
+                || SESSION.contains(&name.as_str())
+                || group.contains("/session.slice/")
+                || group.ends_with("/init.scope");
+            Some(Program {
+                pid,
+                parent: stat.parent,
+                started: Some(stat.started),
+                runs: up.saturating_sub(seconds(stat.started)),
+                cpu: seconds(stat.used),
+                memory: memory * 1024,
+                name,
+                command,
+                own,
+                system,
+                file_gone,
+            })
+        })
+        .collect()
+}
+
+// Programs whose end takes the session of the person with it.
+const SESSION: &[&str] = &[
+    "systemd",
+    "gnome-shell",
+    "gnome-session-binary",
+    "plasmashell",
+    "kwin_wayland",
+    "kwin_x11",
+    "sway",
+    "Hyprland",
+    "Xorg",
+    "Xwayland",
+    "dbus-daemon",
+    "dbus-broker",
+    "sshd",
+    "sshd-session",
+];
+
+/// When the program `pid` started, in clock ticks since the start of the
+/// computer, while it runs.
+pub fn started(pid: u32) -> Option<u64> {
+    Stat::read(pid).map(|stat| stat.started)
+}
+
+/// The main program of each service of systemd: the oldest of its group.
+pub fn services() -> Option<HashSet<u32>> {
+    let mut oldest = HashMap::<String, (u64, u32)>::new();
+    for pid in pids() {
+        let Some(group) = group(pid).filter(|group| group.ends_with(".service")) else {
+            continue;
+        };
+        let Some(started) = started(pid) else {
+            continue;
+        };
+        let first = oldest.entry(group).or_insert((started, pid));
+        *first = (*first).min((started, pid));
+    }
+    Some(oldest.into_values().map(|(_, pid)| pid).collect())
+}
+
+// The control group of systemd in which the program `pid` runs.
+fn group(pid: u32) -> Option<String> {
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("0::") || line.contains(":name=systemd:"))?;
+    Some(line.splitn(3, ':').nth(2)?.to_owned())
+}
+
+/// The memory of this computer.
+pub fn memory() -> u64 {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            let line = text
+                .lines()
+                .find_map(|line| line.strip_prefix("MemTotal:"))?;
+            line.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .unwrap_or_default()
+        * 1024
+}
+
+/// Swap on Linux is a partition, memory or a file of a fixed size. A restart
+/// gives no disk space back.
+pub fn swap(_now: SystemTime) -> Option<Swap> {
+    None
+}
+
+/// How the person gets rid of the load of a program of the system.
+pub fn fresh_start(_name: &str) -> Option<&'static str> {
+    None
+}
+
+fn uptime() -> Option<Duration> {
+    let text = fs::read_to_string("/proc/uptime").ok()?;
+    let seconds = text.split_whitespace().next()?.parse().ok()?;
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+// What the kernel tells of a process in `stat`. The times are in clock ticks.
+#[derive(Debug, PartialEq)]
+struct Stat {
+    name: String,
+    parent: u32,
+    used: u64,
+    started: u64,
+}
+
+impl Stat {
+    fn read(pid: u32) -> Option<Self> {
+        Self::parse(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    }
+
+    // The name is in brackets and can hold spaces and brackets itself. An
+    // ended process that its parent did not ask about yet counts as gone.
+    fn parse(text: &str) -> Option<Self> {
+        let (start, rest) = text.rsplit_once(')')?;
+        let (_, name) = start.split_once('(')?;
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if matches!(*fields.first()?, "Z" | "X") {
+            return None;
+        }
+        let number = |index: usize| fields.get(index)?.parse::<u64>().ok();
+        Some(Self {
+            name: name.to_owned(),
+            parent: fields.get(1)?.parse().ok()?,
+            used: number(11)? + number(12)?,
+            started: number(19)?,
+        })
+    }
 }
 
 fn pids() -> impl Iterator<Item = u32> {
@@ -301,6 +490,21 @@ mod tests {
         assert!(part.contains(&format!("n{}", file.display())), "{part}");
         // A library is in the memory of the program and has no open file.
         assert!(part.contains("/libc.so"), "{part}");
+    }
+
+    #[test]
+    fn a_line_of_stat_tells_the_parent_and_the_times() {
+        let line = "42 (a b) c) S 7 42 42 0 -1 4194304 90 0 0 0 150 50 0 0 20 0 1 0 9000 1 2";
+        assert_eq!(
+            Stat::parse(line),
+            Some(Stat {
+                name: "a b) c".to_owned(),
+                parent: 7,
+                used: 200,
+                started: 9000,
+            })
+        );
+        assert_eq!(Stat::parse(&line.replace(") S ", ") Z ")), None);
     }
 
     #[test]

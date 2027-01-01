@@ -1,7 +1,7 @@
 # Cransweep
 <img width="1041" height="1986" alt="image" src="https://github.com/user-attachments/assets/1b184be0-9730-4738-b91b-0fef366baa05" />
 
-Cransweep finds the disk trash that comes back on a Mac or a Linux computer and deletes it when you ask. The window is written with [Cranpose](https://github.com/samoylenkodmitry/Cranpose) and its Liquid components.
+Cransweep finds the disk trash that comes back on a Mac or a Linux computer and deletes it when you ask. It also finds programs that nobody needs any more or that use too much. It stops those that you tick. The window is written with [Cranpose](https://github.com/samoylenkodmitry/Cranpose) and its Liquid components.
 
 Each kind of trash has a rule in `src/rules.rs`. The parts for one system are in `src/rules/macos.rs` and `src/rules/linux.rs`. The table names the folders of macOS. A section below names those of Linux.
 
@@ -28,6 +28,8 @@ Each kind of trash has a rule in `src/rules.rs`. The parts for one system are in
 | Xcode leftovers | DerivedData, compiled Clang modules, simulator runtimes without a simulator, data of deleted simulators, old device support. When macOS cannot list the simulators, all runtimes show without a tick. | Xcode runs |
 | Android SDK extras | NDKs and build tools older than the two newest, system images that no emulator uses | an emulator runs |
 | Build folders on attached disks | the build folders of the first row on USB disks, cards and other attached disks, also the output of CI runners there. One that git ignores in a checkout has a tick. | something changed it in the last 20 minutes, a process uses it, its CI runner works, or it is in a `ci-cache` folder while any CI job runs. You can force its delete. |
+| Leftover programs | programs of yours that run although their file is gone. What started them has ended, and no service of launchd or systemd keeps them. They run for an hour or more. None has a tick. | the session needs it. Such a program has no row. |
+| Hungry programs | programs that run for an hour or more and keep 80% of a processor core busy, or that hold an eighth of the memory and at least 4 GB. None has a tick. | it runs as another user, such as the system, your session needs it or Cransweep runs in it |
 | Big old files | files of 100 MB or more under the home folder that nothing changed, moved or copied for a month. They have no tick, and no button ticks them all. The card shows the 200 largest. A section below says which folders have no row. | a program has it open, it is locked or you may not delete in its folder |
 | Big old files on attached disks | the same on USB disks, cards and other attached disks. The card tells the free space of each disk. | the same |
 
@@ -41,6 +43,7 @@ The rules for browser copies, Metal archives and Xcode exist only on macOS. The 
 - Old IDE versions are the folders of Android Studio and JetBrains IDEs in `~/.config` and `~/.local/share`. Cransweep finds the installed ones through the `product-info.json` of JetBrains Toolbox, of packages and of unpacked archives.
 - The Android SDK is `~/Android/Sdk`.
 - Attached disks are the local file systems below `/media`, `/run/media` and `/mnt` that you can write to. A disk that the system mounts on demand counts when `/etc/fstab` names a local device for it. A scan wakes such a disk.
+- A leftover program has no row when a new file is at its path, as an update put it there. One in a container has none either.
 - Big files have no row in the hidden folders of home. On a disk with Windows or Linux the system folders have no row.
 
 Cransweep reads the processes and their open files from `/proc`. It needs neither `lsof` nor `ps`. It sees the containers of your user too and finds their files under the paths of the computer. It asks for no password, so it has no rule for files of root such as `/var/cache/pacman`.
@@ -48,6 +51,18 @@ Cransweep reads the processes and their open files from `/proc`. It needs neithe
 A bind mount has the device number of the disk around it. Cransweep asks the kernel whether a folder is the root of a mount and never deletes through one. Files that share blocks on Btrfs or XFS count in full.
 
 Many Linux systems mount a disk with the option `noatime` or `relatime`. With `relatime` the system notes one read of a file each day at most. With `noatime` it notes none, so a file that a program only reads can look old. The cards for big files then say so.
+
+## Programs
+
+A program can run on for weeks after an update or a delete removed its file. An old crash reporter or the helper of a closed app does that. Some of them crash and start again each second, and macOS writes a report each time. A program can also leak memory. The system then moves it to swap files, which take space of the disk.
+
+Cransweep measures the processor time over two gaps of three seconds. A program is busy when it used 80% of a core in both, so a short burst has no row. The memory is the one that Activity Monitor shows, with the part in swap. For a program of another user macOS tells only the part that is not in swap.
+
+A tick and the button Stop ask the program to quit, as the system does before a shutdown. Cransweep waits ten seconds for its end. It never forces a program, as that one can still save its work. The card names a program that did not quit. Each program is known by its number and its start, so a new program with the same number is safe. The sizes on these cards are memory. They do not count as space that a delete frees.
+
+Cransweep stops only programs of your user. A hungry one of the system has a row that tells the reason. For `fseventsd` the row also has the command that starts it fresh.
+
+A line under the free space tells the size of the swap files on a Mac when they take 4 GB or more. No delete helps there. A restart gives the space back. Swap on Linux has a fixed size, so it has no such line.
 
 ## What counts as old
 

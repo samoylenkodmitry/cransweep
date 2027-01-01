@@ -18,7 +18,9 @@ use crate::history::History;
 use crate::model::{Action, Item, Line, Stamp};
 use crate::nuke::{self, Progress};
 use crate::patch;
+use crate::programs::{self, Swap};
 use crate::rules::{self, Env, Keeps, Rule};
+use crate::system;
 
 /// What one rule found in the last scan.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -94,13 +96,18 @@ impl Done {
     }
 
     /// One line that says what the delete did.
-    pub fn summary(&self, title: &str) -> String {
-        let mut line = format!(
-            "{title}: deleted {} of {}, {} freed.",
-            self.deleted,
-            self.asked,
-            fsutil::bytes(self.freed)
-        );
+    pub fn summary(&self, rule: &Rule) -> String {
+        let title = rule.title;
+        let mut line = if rule.programs() {
+            format!("{title}: stopped {} of {}.", self.deleted, self.asked)
+        } else {
+            format!(
+                "{title}: deleted {} of {}, {} freed.",
+                self.deleted,
+                self.asked,
+                fsutil::bytes(self.freed)
+            )
+        };
         match self.saved.len() {
             0 => {}
             1 => line.push_str(&format!(" 1 patch saved in ~/{}.", patch::FOLDER)),
@@ -155,6 +162,8 @@ pub struct AppState {
     pub done: BTreeMap<&'static str, Done>,
     pub message: Option<Message>,
     pub disk: Disk,
+    /// The swap files at the last scan.
+    pub swap: Option<Swap>,
     pub history: History,
     pub scanned_at: Option<SystemTime>,
 }
@@ -173,6 +182,7 @@ impl AppState {
             done: BTreeMap::new(),
             message: None,
             disk: fsutil::disk(),
+            swap: system::swap(SystemTime::now()),
             history: History::load(),
             scanned_at: None,
         }
@@ -405,9 +415,14 @@ impl Store {
     }
 
     /// Ticks or unticks every free item of `rule`. The person ticks each big
-    /// file and each item in use by itself.
+    /// file, each program and each item in use by itself.
     pub fn tick_all(&self, rule: &str, ticked: bool) {
-        if ticked && self.rules.iter().any(|one| one.id == rule && one.files()) {
+        if ticked
+            && self
+                .rules
+                .iter()
+                .any(|one| one.id == rule && one.one_by_one())
+        {
             return;
         }
         self.state.update(|state| {
@@ -576,6 +591,7 @@ impl Store {
             next.scanning = false;
             next.scanned_at = Some(SystemTime::now());
             next.disk = fsutil::disk();
+            next.swap = system::swap(SystemTime::now());
             next.history.save();
             next
         });
@@ -634,6 +650,12 @@ impl Store {
 
     // Scans `rule` again around a delete.
     fn scan_again(&self, rule: &'static Rule, env: &Env) -> Vec<Item> {
+        // The person chose these programs. One that is calm at this moment is
+        // still the one to stop.
+        if rule.programs() {
+            let found = self.state.value().found.get(rule.id).cloned();
+            return programs::running(&found.unwrap_or_default().scanned);
+        }
         if !rule.beside() {
             return scan(rule, env);
         }
@@ -690,7 +712,7 @@ impl Store {
         };
         log::info!(
             "cransweep: {} The disk shows {} more free space. Stayed: {:?}. Failed: {:?}. Saved: {:?}",
-            done.summary(rule.title),
+            done.summary(rule),
             fsutil::bytes(after.saturating_sub(before)),
             done.stayed,
             done.errors,
@@ -716,7 +738,7 @@ impl Store {
             next.running = None;
             next.disk = fsutil::disk();
             next.message = Some(Message {
-                text: done.summary(rule.title),
+                text: done.summary(rule),
                 ok: done.ok(),
             });
             next.done.insert(rule.id, done.clone());
@@ -1145,8 +1167,8 @@ mod tests {
         };
         assert!(done.ok());
         assert_eq!(
-            done.summary("Old builds"),
-            "Old builds: deleted 1 of 3, 0 B freed. 2 were gone already."
+            done.summary(rules::rule(rules::OLD_BUILDS).unwrap()),
+            "Old builds in build folders: deleted 1 of 3, 0 B freed. 2 were gone already."
         );
         // A build folder that is still there did not go.
         let rule = rules::rule("builds").unwrap();

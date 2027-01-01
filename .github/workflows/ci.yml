@@ -77,7 +77,7 @@ jobs:
       - name: Robots
         run: |
           cargo build --locked --tests --features robot
-          for robot in window delete force files rows icon; do
+          for robot in window delete force files programs rows icon; do
             echo "::group::$robot"
             xvfb-run -a -s "-screen 0 1400x1000x24" \
               cargo test --locked --features robot --test "${robot}_robot"

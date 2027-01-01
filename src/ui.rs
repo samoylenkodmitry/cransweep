@@ -21,6 +21,7 @@ use crate::history::Sample;
 use crate::icons;
 use crate::model::{Action, Category, Item, Line};
 use crate::patch;
+use crate::programs;
 use crate::rules::{self, Keeps, Rule};
 use crate::store::{AppState, Done, Running, Step, Store};
 use crate::system;
@@ -46,6 +47,7 @@ fn tint(category: Category) -> Color {
         Category::Android => Color::from_rgb_u8(61, 220, 132),
         Category::Toolchains => Color::from_rgb_u8(255, 69, 58),
         Category::Browsers => Color::from_rgb_u8(255, 55, 95),
+        Category::Programs => Color::from_rgb_u8(0, 199, 190),
         Category::Files => Color::from_rgb_u8(172, 142, 104),
     }
 }
@@ -55,6 +57,14 @@ fn items_text(count: usize) -> String {
         "1 item".to_owned()
     } else {
         format!("{count} items")
+    }
+}
+
+fn programs_text(count: usize) -> String {
+    if count == 1 {
+        "1 program".to_owned()
+    } else {
+        format!("{count} programs")
     }
 }
 
@@ -101,6 +111,9 @@ fn Screen() {
                         move || {
                             Header(store, Rc::clone(&state));
                             Stats(Rc::clone(&state));
+                            if let Some(line) = programs::swap_line(state.swap) {
+                                SwapLine(line);
+                            }
                             AgePanel(store, state.age());
                             Filters(filter, Rc::clone(&state));
                             for rule in rules::active() {
@@ -120,7 +133,8 @@ fn Screen() {
                             }
                             Text(
                                 "Cransweep deletes only what a card lists and only after you confirm. \
-                             Items in use stay. You can tick a build folder in use to force its delete.",
+                             Items in use stay. You can tick a build folder in use to force its delete. \
+                             It stops only the programs that you tick.",
                                 Modifier::empty().padding_symmetric(4.0, 8.0),
                                 colored(
                                     &liquid_typography().caption1,
@@ -163,6 +177,9 @@ fn title_of(rule_id: &str) -> &'static str {
 fn running_text(running: &Running) -> (String, String, f32) {
     let title = title_of(running.rule);
     let progress = &running.progress;
+    if rules::rule(running.rule).is_some_and(Rule::programs) {
+        return stopping_text(title, running);
+    }
     let share = if progress.total > 0 {
         (progress.passed as f32 / progress.total as f32).min(1.0)
     } else {
@@ -198,6 +215,33 @@ fn running_text(running: &Running) -> (String, String, f32) {
         Step::Measuring => (
             format!("Measuring what is left in {title}"),
             format!("{} freed.", bytes(progress.freed)),
+            1.0,
+        ),
+    }
+}
+
+// The same for the stop of programs, which frees no disk space.
+fn stopping_text(title: &str, running: &Running) -> (String, String, f32) {
+    let progress = &running.progress;
+    let passed = progress.item.saturating_sub(1) as f32 / progress.items.max(1) as f32;
+    match running.step {
+        Step::Checking => (
+            format!("Checking {title}"),
+            "A program that ended needs no stop.".to_owned(),
+            0.0,
+        ),
+        Step::Deleting => (
+            format!(
+                "Stopping {title}: {} of {}",
+                progress.item.max(1),
+                progress.items
+            ),
+            format!("{} can need some seconds to quit.", progress.label),
+            passed,
+        ),
+        Step::Measuring => (
+            format!("Checking what still runs in {title}"),
+            String::new(),
             1.0,
         ),
     }
@@ -417,6 +461,28 @@ fn Stats(state: Rc<AppState>) {
                 bytes(freed),
                 "deleted with Cransweep".to_owned(),
                 None,
+            );
+        },
+    );
+}
+
+// What takes space of the disk and has no card, as no delete helps.
+#[composable]
+fn SwapLine(line: String) {
+    let colors = liquid_colors();
+    Row(
+        Modifier::empty()
+            .fill_max_width()
+            .padding_symmetric(4.0, 0.0),
+        RowSpec::default()
+            .vertical_alignment(VerticalAlignment::CenterVertically)
+            .horizontal_arrangement(LinearArrangement::SpacedBy(10.0)),
+        move || {
+            Icon(icons::CHIP, None, 18.0, colors.warning);
+            Text(
+                line.clone(),
+                Modifier::empty().weight(1.0),
+                colored(&liquid_typography().footnote, colors.secondary_label),
             );
         },
     );
@@ -653,6 +719,8 @@ fn RuleCard(
     let found = state.found.get(rule.id).cloned().unwrap_or_default();
     let total: u64 = found.items.iter().map(|item| item.bytes).sum();
     let summary = Summary {
+        programs: rule.programs(),
+        memory: found.items.iter().map(|item| item.memory).sum(),
         total,
         count: found.items.len(),
         held: found
@@ -714,9 +782,9 @@ fn RuleCard(
                     );
                 }
                 if let Some(done) = done.clone() {
-                    DoneLines(done);
+                    DoneLines(done, rule.programs());
                 }
-                if let Some((last, left)) = last_nuke {
+                if let Some((last, left)) = last_nuke.filter(|_| !rule.programs()) {
                     // Under another limit the list has other items, so its
                     // size tells no growth.
                     let same = age.is_none() || !matches!(rule.keeps, Keeps::Young(_));
@@ -736,6 +804,9 @@ fn RuleCard(
 // The numbers a rule card shows in its header.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Summary {
+    /// The items are programs, whose size is `memory` and not `total`.
+    programs: bool,
+    memory: u64,
     total: u64,
     count: usize,
     /// The items that stay, and those among them that no tick can force.
@@ -765,7 +836,9 @@ fn RuleHeader(
         move || {
             Badge(rule.icon, color, 44.0);
             RuleTitle(rule, age);
-            Sparkline(scans.clone(), color);
+            if !rule.programs() {
+                Sparkline(scans.clone(), color);
+            }
             RuleSize(summary);
             if summary.nuking {
                 LiquidActivityIndicator(
@@ -782,9 +855,14 @@ fn RuleHeader(
                 );
             } else {
                 let all_busy = summary.count > 0 && summary.busy == summary.count;
+                let action = if summary.programs {
+                    format!("Stop {}", programs_text(summary.chosen))
+                } else {
+                    format!("Nuke {}", bytes(summary.chosen_bytes))
+                };
                 NukeButton(
-                    summary.chosen,
-                    summary.chosen_bytes,
+                    action,
+                    summary.chosen > 0,
                     summary.count,
                     all_busy,
                     move || confirm.set(Some(rule.id)),
@@ -834,7 +912,7 @@ const SHOWN_LINES: usize = 3;
 // What the last delete of this card did: the counts, then what stayed and
 // what failed.
 #[composable]
-fn DoneLines(done: Done) {
+fn DoneLines(done: Done, programs: bool) {
     Column(
         Modifier::empty().fill_max_width(),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(4.0)),
@@ -854,14 +932,24 @@ fn DoneLines(done: Done) {
                         } else {
                             Icon(icons::WARNING, None, 16.0, colors.warning);
                         }
-                        Text(
+                        let text = if programs {
+                            format!(
+                                "The last stop ended {} of {}.{}",
+                                done.deleted,
+                                programs_text(done.asked),
+                                done.gone_already()
+                            )
+                        } else {
                             format!(
                                 "The last delete removed {} of {} items and freed {}.{}",
                                 done.deleted,
                                 done.asked,
                                 bytes(done.freed),
                                 done.gone_already()
-                            ),
+                            )
+                        };
+                        Text(
+                            text,
                             Modifier::empty().weight(1.0),
                             colored(&liquid_typography().footnote, colors.label),
                         );
@@ -936,8 +1024,13 @@ fn RuleSize(summary: Summary) {
             .vertical_arrangement(LinearArrangement::SpacedBy(2.0)),
         move || {
             let colors = liquid_colors();
-            let size = if summary.done || summary.total > 0 {
-                bytes(summary.total)
+            let total = if summary.programs {
+                summary.memory
+            } else {
+                summary.total
+            };
+            let size = if summary.done || total > 0 {
+                bytes(total)
             } else {
                 "…".to_owned()
             };
@@ -946,11 +1039,15 @@ fn RuleSize(summary: Summary) {
                 Modifier::empty(),
                 colored(&liquid_typography().title3, colors.label),
             );
-            let count = summary.count;
-            let line = if summary.held > 0 {
-                format!("{}, {} stay", items_text(count), summary.held)
+            let count = if summary.programs {
+                format!("memory of {}", programs_text(summary.count))
             } else {
-                items_text(count)
+                items_text(summary.count)
+            };
+            let line = if summary.held > 0 {
+                format!("{count}, {} stay", summary.held)
+            } else {
+                count
             };
             Text(
                 line,
@@ -1024,13 +1121,12 @@ const SHOWN_ITEMS: usize = 200;
 
 #[composable]
 fn NukeButton(
-    chosen: usize,
-    chosen_bytes: u64,
+    action: String,
+    enabled: bool,
     count: usize,
     all_busy: bool,
     on_click: impl Fn() + 'static,
 ) {
-    let enabled = chosen > 0;
     let spec = if enabled {
         GlassButtonSpec::destructive()
     } else {
@@ -1048,7 +1144,7 @@ fn NukeButton(
         },
         move || {
             let label = if enabled {
-                format!("Nuke {}", bytes(chosen_bytes))
+                action.clone()
             } else if all_busy {
                 "All stay".to_owned()
             } else if count > 0 {
@@ -1112,7 +1208,14 @@ fn Disclosure(
             let label = if expanded {
                 "Hide the items".to_owned()
             } else {
-                format!("Show {}", items_text(count))
+                format!(
+                    "Show {}",
+                    if rule.programs() {
+                        programs_text(count)
+                    } else {
+                        items_text(count)
+                    }
+                )
             };
             Text(
                 label,
@@ -1120,7 +1223,7 @@ fn Disclosure(
                 colored(&liquid_typography().subheadline, colors.accent),
             );
             if expanded {
-                if !rule.files() {
+                if !rule.one_by_one() {
                     TextAction("Tick all", move || store.get().tick_all(rule.id, true));
                 }
                 TextAction("Untick all", move || store.get().tick_all(rule.id, false));
@@ -1251,7 +1354,11 @@ fn ItemRow(store: Handle<Arc<Store>>, item: Item, ticked: bool, color: Color) {
                 );
             }
             Text(
-                bytes(item.bytes),
+                bytes(if matches!(item.action, Action::Stop { .. }) {
+                    item.memory
+                } else {
+                    item.bytes
+                }),
                 Modifier::empty().width_in(70.0, 120.0),
                 colored(
                     &liquid_typography().callout,
@@ -1326,7 +1433,7 @@ fn ConfirmNuke(
         &asked.text,
         move |scope| {
             scope.action("Cancel", LiquidAlertRole::Cancel, || {});
-            scope.action("Delete", LiquidAlertRole::Destructive, move || {
+            scope.action(asked.verb, LiquidAlertRole::Destructive, move || {
                 store.get().nuke(rule_id);
             });
         },
@@ -1348,6 +1455,8 @@ fn first_names(names: &[String]) -> String {
 #[derive(Clone, Default)]
 struct Question {
     rule: &'static str,
+    /// What the button says.
+    verb: &'static str,
     title: String,
     text: String,
 }
@@ -1356,6 +1465,23 @@ impl Question {
     fn new(rule: &'static Rule, state: &AppState) -> Self {
         let chosen = state.chosen(rule.id);
         let count = chosen.len();
+        if rule.programs() {
+            let names: Vec<String> = chosen
+                .iter()
+                .map(|item| item.label.replace("  ", " "))
+                .collect();
+            return Self {
+                rule: rule.id,
+                verb: "Stop",
+                title: format!("Stop {}?", programs_text(count)),
+                text: format!(
+                    "Cransweep asks {} to quit, as the system does before a shutdown: {}. What a \
+                     program did not save can be lost. Some programs start again by themselves.",
+                    if count == 1 { "it" } else { "them" },
+                    first_names(&names)
+                ),
+            };
+        }
         let size = bytes(state.chosen_bytes(rule.id));
         let saves = state
             .chosen(rule.id)
@@ -1390,6 +1516,7 @@ impl Question {
         };
         Self {
             rule: rule.id,
+            verb: "Delete",
             title: format!("Delete {} from {}?", items_text(count), rule.title),
             text,
         }

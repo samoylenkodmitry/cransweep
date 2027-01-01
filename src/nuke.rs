@@ -67,7 +67,7 @@ pub fn nuke(items: &[Item], patches: &Path, report: &mut dyn FnMut(&Progress)) -
         report(&progress);
         let before = progress.freed;
         let failures = run(item, patches, &mut outcome.saved, &mut progress, report);
-        if matches!(item.action, Action::Run(_)) && failures.is_empty() {
+        if matches!(item.action, Action::Run(_) | Action::Stop { .. }) && failures.is_empty() {
             progress.freed += item.bytes;
             progress.passed += item.bytes;
         }
@@ -196,6 +196,7 @@ fn run(
             let result = guard_file(path).and_then(|()| remove_file(path, seen, progress, report));
             failures.extend(result.err());
         }
+        Action::Stop { pid, started } => failures.extend(stop(*pid, *started).err()),
         Action::Run(command) => {
             let Some((program, args)) = command.split_first() else {
                 failures.push("empty command".to_owned());
@@ -216,6 +217,42 @@ fn run(
         }
     }
     failures
+}
+
+// How long a program can take to quit: it can save its work first.
+const QUIT_TAKES: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
+// Asks the program `pid` to quit and waits until it is gone. Its start tells
+// it from a later program with the same number. Nothing forces it: a program
+// that does not quit can still save what it holds.
+fn stop(pid: u32, started: u64) -> Result<(), String> {
+    let runs = || system::started(pid) == Some(started);
+    let number = libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|number| *number > 1 && pid != std::process::id())
+        .ok_or("it stays, Cransweep does not stop it")?;
+    if !runs() {
+        return Ok(());
+    }
+    // SAFETY: the call takes two numbers. A positive one names one process.
+    if unsafe { libc::kill(number, libc::SIGTERM) } != 0 {
+        let error = io::Error::last_os_error();
+        return if runs() {
+            Err(format!("it did not quit: {error}"))
+        } else {
+            Ok(())
+        };
+    }
+    let asked = Instant::now();
+    while runs() {
+        if asked.elapsed() >= QUIT_TAKES {
+            return Err(format!(
+                "it did not quit. In a terminal, kill -9 {pid} ends it without a save"
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
 }
 
 // How long a build that started after the scan can keep its folder.
