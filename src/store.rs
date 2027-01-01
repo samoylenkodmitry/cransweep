@@ -145,6 +145,9 @@ pub struct AppState {
     /// The ticks the person set or cleared. Every other free item is
     /// ticked, unless it is optional.
     pub ticks: BTreeMap<String, bool>,
+    /// The items in use that the person ticked all the same. A tick from
+    /// the time before something used the item is not enough.
+    pub forced: BTreeSet<String>,
     pub running: Option<Running>,
     /// The rules whose delete waits, in the order they run.
     pub waiting: Vec<&'static str>,
@@ -164,6 +167,7 @@ impl AppState {
             walking: BTreeSet::new(),
             scan_waits: false,
             ticks: BTreeMap::new(),
+            forced: BTreeSet::new(),
             running: None,
             waiting: Vec::new(),
             done: BTreeMap::new(),
@@ -191,7 +195,42 @@ impl AppState {
 
     /// Whether a delete of its rule would delete `item`.
     pub fn ticked(&self, item: &Item) -> bool {
-        item.busy.is_none() && self.ticks.get(&item.id).copied().unwrap_or(!item.optional)
+        if item.held().is_some() {
+            return item.busy.is_none() && self.forced.contains(&item.id);
+        }
+        self.ticks.get(&item.id).copied().unwrap_or(!item.optional)
+    }
+
+    fn set_tick(&mut self, id: &str, ticked: bool) {
+        let in_use = self
+            .found
+            .values()
+            .flat_map(|found| &found.items)
+            .any(|item| item.id == id && item.in_use.is_some());
+        if !ticked {
+            self.forced.remove(id);
+        } else if in_use {
+            self.forced.insert(id.to_owned());
+            return;
+        }
+        self.ticks.insert(id.to_owned(), ticked);
+    }
+
+    // After a scan of `rule`: a forced item that nothing uses any more has a
+    // plain tick, and one without a row has none.
+    fn settle_forced(&mut self, rule: &str) {
+        let items = self.found.get(rule).map_or(&[][..], |found| &found.items);
+        let ticks = &mut self.ticks;
+        self.forced.retain(|id| {
+            if id.split_once(':').is_none_or(|(of, _)| of != rule) {
+                return true;
+            }
+            let item = items.iter().find(|item| item.id == *id);
+            if item.is_some_and(|item| item.held().is_none()) {
+                ticks.insert(id.clone(), true);
+            }
+            item.is_some_and(|item| item.in_use.is_some())
+        });
     }
 
     /// The items of `rule` that a delete of the rule would delete.
@@ -224,6 +263,11 @@ impl AppState {
             .iter()
             .flat_map(|item| item.paths.iter().map(PathBuf::as_path))
             .collect();
+        let builds: BTreeSet<&Path> = chosen
+            .iter()
+            .filter(|item| matches!(item.action, Action::RemoveBuild { .. }))
+            .filter_map(|item| item.action.build_folder())
+            .collect();
         let covered = |path: &PathBuf| {
             path.ancestors()
                 .skip(1)
@@ -234,7 +278,8 @@ impl AppState {
             .filter(|item| match &item.action {
                 // They go with their build folder, or with its worktree.
                 Action::RemoveOldBuilds { path } => {
-                    !path.ancestors().any(|folder| paths.contains(folder))
+                    !builds.contains(path.as_path())
+                        && !path.ancestors().any(|folder| paths.contains(folder))
                 }
                 _ => item.paths.is_empty() || !item.paths.iter().all(covered),
             })
@@ -275,6 +320,9 @@ struct Asked {
     saves: bool,
     /// The file, when the item is one.
     seen: Option<Stamp>,
+    /// The window said that something uses the item, and the person ticked
+    /// it.
+    force: bool,
 }
 
 impl Asked {
@@ -283,6 +331,7 @@ impl Asked {
             id: item.id.clone(),
             saves: item.saves,
             seen: stamp(item),
+            force: item.in_use.is_some(),
         }
     }
 }
@@ -292,7 +341,11 @@ impl Asked {
 fn forget_grown(ticks: &mut BTreeMap<String, bool>, before: &[Item], after: &[Item]) {
     for item in after {
         let old = before.iter().find(|old| old.id == item.id);
-        if old.is_some_and(|old| old.paths != item.paths) && ticks.get(&item.id) == Some(&true) {
+        // The output of a build folder is the same thing after each build.
+        if item.action.build_folder().is_none()
+            && old.is_some_and(|old| old.paths != item.paths)
+            && ticks.get(&item.id) == Some(&true)
+        {
             ticks.remove(&item.id);
         }
     }
@@ -346,13 +399,13 @@ impl Store {
     pub fn tick(&self, id: &str, ticked: bool) {
         self.state.update(|state| {
             let mut next = state.clone();
-            next.ticks.insert(id.to_owned(), ticked);
+            next.set_tick(id, ticked);
             next
         });
     }
 
     /// Ticks or unticks every free item of `rule`. The person ticks each big
-    /// file by itself.
+    /// file and each item in use by itself.
     pub fn tick_all(&self, rule: &str, ticked: bool) {
         if ticked && self.rules.iter().any(|one| one.id == rule && one.files()) {
             return;
@@ -361,7 +414,9 @@ impl Store {
             let mut next = state.clone();
             if let Some(found) = state.found.get(rule) {
                 for item in &found.items {
-                    next.ticks.insert(item.id.clone(), ticked);
+                    if !ticked || item.held().is_none() {
+                        next.set_tick(&item.id, ticked);
+                    }
                 }
             }
             next
@@ -559,6 +614,7 @@ impl Store {
             let bytes = found.items.iter().map(|item| item.bytes).sum();
             next.history.record_scan(rule.id, bytes, at);
             next.found.insert(rule.id, found.clone());
+            next.settle_forced(rule.id);
             next
         });
     }
@@ -652,6 +708,11 @@ impl Store {
                 fsutil::unix(SystemTime::now()),
             );
             next.found.insert(rule.id, found.clone());
+            // A new build makes the folder again. Its delete needs a new tick.
+            for asked in asked {
+                next.forced.remove(&asked.id);
+            }
+            next.settle_forced(rule.id);
             next.running = None;
             next.disk = fsutil::disk();
             next.message = Some(Message {
@@ -710,7 +771,13 @@ fn still_free(
 ) -> (Vec<Item>, Vec<String>, usize) {
     let mut stayed = Vec::new();
     let mut gone = 0;
-    for Asked { id, saves, seen } in asked {
+    for Asked {
+        id,
+        saves,
+        seen,
+        force,
+    } in asked
+    {
         match fresh.iter_mut().find(|item| &item.id == id) {
             Some(item) => {
                 if *seen != stamp(item) {
@@ -721,8 +788,13 @@ fn still_free(
                     item.busy
                         .get_or_insert_with(|| "it has new work without a copy".to_owned());
                 }
-                if let Some(busy) = &item.busy {
-                    stayed.push(format!("{}: {busy}", item.label));
+                let held = if *force {
+                    item.busy.as_deref()
+                } else {
+                    item.held()
+                };
+                if let Some(reason) = held {
+                    stayed.push(format!("{}: {reason}", item.label));
                 }
             }
             None => match there(id) {
@@ -731,7 +803,12 @@ fn still_free(
             },
         }
     }
-    fresh.retain(|item| item.busy.is_none() && asked.iter().any(|asked| asked.id == item.id));
+    fresh.retain(|item| {
+        item.busy.is_none()
+            && asked
+                .iter()
+                .any(|asked| asked.id == item.id && (asked.force || item.in_use.is_none()))
+    });
     (fresh, stayed, gone)
 }
 
@@ -756,7 +833,11 @@ fn look_again(rule: &Rule, env: &Env, known: &[Item]) -> Vec<Item> {
     if rule.files() {
         return files::look_again(env, known);
     }
-    let folders: Vec<PathBuf> = known.iter().flat_map(|item| item.paths.clone()).collect();
+    let folders: BTreeSet<&Path> = known
+        .iter()
+        .filter_map(|item| item.action.build_folder())
+        .collect();
+    let folders: Vec<PathBuf> = folders.into_iter().map(Path::to_path_buf).collect();
     check_all(rule, env, &rules::disk_build_rows(env, &folders))
 }
 
@@ -783,7 +864,12 @@ pub(crate) fn check(rule: &Rule, env: &Env, mut item: Item) -> Item {
     if let (Keeps::InUse(limit), Some(newest)) = (rule.keeps, item.newest)
         && fsutil::younger(env.now, newest, limit)
     {
-        item = item.busy(Some(rules::changed(env.now, newest)));
+        let reason = Some(rules::changed(env.now, newest));
+        item = if item.action.build_folder().is_some() {
+            item.in_use(reason)
+        } else {
+            item.busy(reason)
+        };
     }
     if !rule.asks_git || item.busy.is_some() || item.bytes < rule.min_bytes {
         return item;
@@ -909,12 +995,116 @@ mod tests {
             id: format!("worktrees:/a/{name}"),
             saves,
             seen: None,
+            force: false,
         });
         let (free, stayed, gone) = still_free(&asked, fresh, |_| None);
         let free: Vec<&str> = free.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(free, ["/a/told", "/a/clean"]);
         assert_eq!(stayed, ["/a/new: it has new work without a copy"]);
         assert_eq!(gone, 1);
+    }
+
+    fn build(path: &str, bytes: u64) -> Item {
+        let folder = PathBuf::from(path);
+        let parts = vec![folder.clone()];
+        let mut item = Item::new("builds", path, path, Action::RemoveBuild { folder, parts });
+        item.bytes = bytes;
+        item
+    }
+
+    #[test]
+    fn an_item_in_use_goes_only_after_a_tick_of_its_own() {
+        let used = |path: &str| build(path, 5).in_use(Some("zsh uses it".to_owned()));
+        let list = |items: Vec<Item>| Found {
+            items,
+            ..Found::default()
+        };
+        let mut state = state(vec![build("/a/one/target", 3).optional(true)]);
+        let (one, two) = ("builds:/a/one/target", "builds:/a/two/target");
+        // A tick from the time before the use does not force the delete.
+        state.set_tick(one, true);
+        assert_eq!(state.chosen_bytes("builds"), 3);
+        let found = list(vec![
+            used("/a/one/target").optional(true),
+            used("/a/two/target"),
+        ]);
+        state.found.insert("builds", found.clone());
+        state.settle_forced("builds");
+        assert_eq!(state.chosen_bytes("builds"), 0);
+        state.set_tick(two, true);
+        state.settle_forced("builds");
+        state.settle_forced("worktrees");
+        assert_eq!(state.chosen_bytes("builds"), 5);
+        assert_eq!(state.reclaimable(), 5);
+        let asked = Asked::new(state.chosen("builds")[0]);
+        assert!(asked.force);
+        state.set_tick(two, false);
+        assert_eq!(state.chosen_bytes("builds"), 0);
+        // A forced item that gets free keeps the tick, and no later use passes
+        // for forced.
+        state.set_tick(one, true);
+        let free = list(vec![build("/a/one/target", 3).optional(true)]);
+        state.found.insert("builds", free);
+        state.settle_forced("builds");
+        assert_eq!(state.chosen_bytes("builds"), 3);
+        state.found.insert("builds", found);
+        state.settle_forced("builds");
+        assert_eq!(state.chosen_bytes("builds"), 0);
+        // A folder that went and came back needs a new tick too.
+        state.set_tick(two, true);
+        let found = state.found.insert("builds", list(Vec::new())).unwrap();
+        state.settle_forced("builds");
+        state.found.insert("builds", found);
+        assert_eq!(state.chosen_bytes("builds"), 0);
+        // Nothing forces a hard reason.
+        state.set_tick(two, true);
+        let item = used("/a/two/target");
+        assert!(state.ticked(&item));
+        assert!(!state.ticked(&item.busy(Some("another disk is mounted".to_owned()))));
+    }
+
+    #[test]
+    fn a_delete_takes_an_item_in_use_only_when_it_was_forced() {
+        let used = |path: &str| build(path, 5).in_use(Some("cargo uses it".to_owned()));
+        let fresh = || {
+            let held = used("/a/held").busy(Some("it holds 1 stash".to_owned()));
+            vec![used("/a/forced"), used("/a/later"), held]
+        };
+        let asked = [("forced", true), ("later", false), ("held", true)].map(|(name, force)| {
+            let id = format!("builds:/a/{name}");
+            Asked {
+                id,
+                saves: false,
+                seen: None,
+                force,
+            }
+        });
+        let (items, stayed, gone) = still_free(&asked, fresh(), |_| None);
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!((labels, gone), (vec!["/a/forced"], 0));
+        assert_eq!(
+            stayed,
+            ["/a/later: cargo uses it", "/a/held: it holds 1 stash"]
+        );
+    }
+
+    #[test]
+    fn work_without_a_copy_holds_a_build_folder_in_use() {
+        let fixture = checkout::tests::Fixture::new("forced-work");
+        let target = fixture.root.join("code/host/target");
+        let inner = target.join("copy");
+        std::fs::create_dir_all(&inner).unwrap();
+        // A smaller folder has no row, so nobody asks git about it.
+        std::fs::write(target.join("app"), vec![1; 11_000_000]).unwrap();
+        checkout::tests::run(&inner, &["init", "-q"]);
+        std::fs::write(inner.join("new.rs"), b"only here").unwrap();
+        checkout::tests::run(&inner, &["add", "."]);
+        checkout::tests::commit(&inner, "only here");
+        let item = build(&target.to_string_lossy(), 0).in_use(Some("zsh uses it".to_owned()));
+        let env = Env::read();
+        let item = check(rules::rule("builds").unwrap(), &env, item);
+        assert!(item.bytes > 0 && item.in_use.is_some());
+        assert!(item.busy.is_some(), "{item:?}");
     }
 
     // Each card has its own limit.
@@ -932,6 +1122,7 @@ mod tests {
             id: format!("{rule}:{}", path.display()),
             saves: false,
             seen: None,
+            force: false,
         };
         let now = SystemTime::now();
         // The builds that `cargo-seed` took from a folder that stays, then
@@ -1053,5 +1244,17 @@ mod tests {
             },
         );
         assert_eq!(state.reclaimable(), 14);
+        // A folder whose results stay lists its parts.
+        let parts = vec![PathBuf::from("/a/busy/target/debug")];
+        let folder = PathBuf::from("/a/busy/target");
+        let mut split = Item::new(
+            "builds",
+            "/a/busy/target",
+            "busy",
+            Action::RemoveBuild { folder, parts },
+        );
+        split.bytes = 20;
+        state.found.get_mut("builds").unwrap().items.push(split);
+        assert_eq!(state.reclaimable(), 29);
     }
 }

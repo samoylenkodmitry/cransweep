@@ -2,7 +2,7 @@
 
 use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// A group of rules, shown as one filter chip.
@@ -104,8 +104,18 @@ pub enum Action {
     /// copy of the project in `kept`. The delete asks git once more whether
     /// work would be lost.
     RemoveClone { path: PathBuf, kept: PathBuf },
-    /// Deletes a build folder on an attached disk, when it still is one.
-    RemoveBuild { path: PathBuf },
+    /// Deletes the output in the build folder `folder`, when it still is one:
+    /// `parts`, which is the folder itself when it holds nothing else.
+    RemoveBuild {
+        folder: PathBuf,
+        parts: Vec<PathBuf>,
+    },
+    /// Deletes `paths`, which are in the build folder `folder` and which Cargo
+    /// did not make.
+    RemoveBeside {
+        folder: PathBuf,
+        paths: Vec<PathBuf>,
+    },
     /// Deletes the builds in a Cargo target folder that no build needs at that
     /// moment. The folder itself stays.
     RemoveOldBuilds { path: PathBuf },
@@ -115,6 +125,19 @@ pub enum Action {
     /// Runs a program with its arguments: the tool that owns the data
     /// deletes it, so its own records stay right.
     Run(Vec<String>),
+}
+
+impl Action {
+    /// The build folder in which the action deletes output or what lies beside
+    /// it.
+    pub fn build_folder(&self) -> Option<&Path> {
+        match self {
+            Action::RemoveBuild { folder, .. } | Action::RemoveBeside { folder, .. } => {
+                Some(folder)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// One thing that can be deleted.
@@ -131,6 +154,9 @@ pub struct Item {
     pub newest: Option<SystemTime>,
     /// Why the item can't be deleted now, when it can't.
     pub busy: Option<String>,
+    /// What works with the item now. It stays until the person forces its
+    /// delete. Only the items of build folders have this.
+    pub in_use: Option<String>,
     /// A fact the person should know before deleting, shown under the item.
     pub note: Option<String>,
     /// The item starts without a tick: its delete costs more than a new
@@ -148,10 +174,11 @@ pub struct Item {
 impl Item {
     pub fn new(rule: &str, key: &str, label: impl Into<String>, action: Action) -> Self {
         let paths = match &action {
-            Action::Remove(paths) => paths.clone(),
+            Action::Remove(paths)
+            | Action::RemoveBuild { parts: paths, .. }
+            | Action::RemoveBeside { paths, .. } => paths.clone(),
             Action::RemoveWorktree { path }
             | Action::RemoveClone { path, .. }
-            | Action::RemoveBuild { path }
             | Action::RemoveFile { path, .. } => vec![path.clone()],
             // The size is not that of the folder.
             Action::RemoveOldBuilds { .. } | Action::Run(_) => Vec::new(),
@@ -168,6 +195,7 @@ impl Item {
             bytes: 0,
             newest: None,
             busy: None,
+            in_use: None,
             note: None,
             optional: false,
             saves: false,
@@ -197,6 +225,18 @@ impl Item {
             self.busy = reason;
         }
         self
+    }
+
+    pub fn in_use(mut self, reason: Option<String>) -> Self {
+        if self.in_use.is_none() {
+            self.in_use = reason;
+        }
+        self
+    }
+
+    /// Why the item stays unless the person forces its delete.
+    pub fn held(&self) -> Option<&str> {
+        self.busy.as_deref().or(self.in_use.as_deref())
     }
 
     pub fn optional(mut self, optional: bool) -> Self {

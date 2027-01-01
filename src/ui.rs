@@ -19,7 +19,7 @@ use crate::files;
 use crate::fsutil::{ago, bytes, tilde};
 use crate::history::Sample;
 use crate::icons;
-use crate::model::{Category, Item, Line};
+use crate::model::{Action, Category, Item, Line};
 use crate::patch;
 use crate::rules::{self, Keeps, Rule};
 use crate::store::{AppState, Done, Running, Step, Store};
@@ -120,7 +120,7 @@ fn Screen() {
                             }
                             Text(
                                 "Cransweep deletes only what a card lists and only after you confirm. \
-                             Items in use wait for the next scan.",
+                             Items in use stay. You can tick a build folder in use to force its delete.",
                                 Modifier::empty().padding_symmetric(4.0, 8.0),
                                 colored(
                                     &liquid_typography().caption1,
@@ -655,6 +655,11 @@ fn RuleCard(
     let summary = Summary {
         total,
         count: found.items.len(),
+        held: found
+            .items
+            .iter()
+            .filter(|item| item.held().is_some() && !state.ticked(item))
+            .count(),
         busy: found
             .items
             .iter()
@@ -733,6 +738,8 @@ fn RuleCard(
 struct Summary {
     total: u64,
     count: usize,
+    /// The items that stay, and those among them that no tick can force.
+    held: usize,
     busy: usize,
     done: bool,
     nuking: bool,
@@ -940,8 +947,8 @@ fn RuleSize(summary: Summary) {
                 colored(&liquid_typography().title3, colors.label),
             );
             let count = summary.count;
-            let line = if summary.busy > 0 {
-                format!("{}, {} stay", items_text(count), summary.busy)
+            let line = if summary.held > 0 {
+                format!("{}, {} stay", items_text(count), summary.held)
             } else {
                 items_text(count)
             };
@@ -1223,6 +1230,16 @@ fn ItemRow(store: Handle<Arc<Store>>, item: Item, ticked: bool, color: Color) {
                             Modifier::empty(),
                             colored(&liquid_typography().caption1, colors.warning),
                         );
+                    } else if let Some(used) = item.in_use.clone() {
+                        Text(
+                            if ticked {
+                                format!("In use: {used}. It goes all the same.")
+                            } else {
+                                format!("In use: {used}. It stays without a tick.")
+                            },
+                            Modifier::empty(),
+                            colored(&liquid_typography().caption1, colors.warning),
+                        );
                     }
                 },
             );
@@ -1316,8 +1333,17 @@ fn ConfirmNuke(
     );
 }
 
-// The files that the question names.
+// The items that the question names.
 const NAMED: usize = 5;
+
+// The first of `names`, then how many more there are.
+fn first_names(names: &[String]) -> String {
+    let shown = names[..names.len().min(NAMED)].join(", ");
+    match names.len().saturating_sub(NAMED) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
 
 #[derive(Clone, Default)]
 struct Question {
@@ -1349,24 +1375,17 @@ impl Question {
         };
         let text = if rule.files() {
             // The person sees once more which files go.
-            let names: Vec<&str> = chosen
-                .iter()
-                .take(NAMED)
-                .map(|item| item.label.as_str())
-                .collect();
-            let more = match count.saturating_sub(NAMED) {
-                0 => String::new(),
-                more => format!(" and {more} more"),
-            };
+            let names: Vec<String> = chosen.iter().map(|item| item.label.clone()).collect();
             format!(
-                "This deletes {size} for good, without the Trash: {}{more}. Each file can be the \
-                 only copy.",
-                names.join(", ")
+                "This deletes {size} for good, without the Trash: {}. Each file can be the only \
+                 copy.",
+                first_names(&names)
             )
         } else {
             format!(
-                "This deletes {size} for good, without the Trash.{patches} {}",
-                rule.about
+                "This deletes {size} for good, without the Trash.{patches} {}{}",
+                rule.about,
+                forced(&chosen)
             )
         };
         Self {
@@ -1377,9 +1396,40 @@ impl Question {
     }
 }
 
+// What the person should know of the `chosen` items that are in use, and of
+// those that no build makes again.
+fn forced(chosen: &[&Item]) -> String {
+    let mut text = String::new();
+    let used: Vec<String> = chosen
+        .iter()
+        .filter_map(|item| {
+            let used = item.in_use.as_deref()?;
+            Some(format!("{} ({used})", item.label.replace("  ", " ")))
+        })
+        .collect();
+    if !used.is_empty() {
+        text.push_str(&format!(
+            "\n\nIn use now: {}. A build or a program that runs there can fail.",
+            first_names(&used)
+        ));
+    }
+    let beside: Vec<String> = chosen
+        .iter()
+        .filter(|item| matches!(item.action, Action::RemoveBeside { .. }))
+        .map(|item| item.label.replace("  ", " "))
+        .collect();
+    if !beside.is_empty() {
+        text.push_str(&format!(
+            "\n\nNo build makes this again: {}.",
+            first_names(&beside)
+        ));
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
-    use super::mark_start;
+    use super::*;
 
     #[test]
     fn a_mark_stays_in_its_line() {
@@ -1388,5 +1438,35 @@ mod tests {
         assert_eq!(mark_start(390.0, 64.0, 400.0), 336.0);
         // The window is narrower than the mark.
         assert_eq!(mark_start(10.0, 96.0, 40.0), 0.0);
+    }
+
+    #[test]
+    fn the_question_names_what_is_in_use_and_what_no_build_makes() {
+        let folder = std::path::PathBuf::from("/a/app/target");
+        let build = Item::new(
+            "builds",
+            "/a/app/target",
+            "app  Cargo target",
+            Action::RemoveBuild {
+                folder: folder.clone(),
+                parts: vec![folder.clone()],
+            },
+        );
+        assert_eq!(forced(&[&build]), "");
+        let build = build.in_use(Some("zsh uses it".to_owned()));
+        let result = Item::new(
+            "builds",
+            "/a/app/target/verified",
+            "app  verified in target",
+            Action::RemoveBeside {
+                paths: vec![folder.join("verified")],
+                folder,
+            },
+        );
+        let text = forced(&[&build, &result]);
+        assert!(text.contains("In use now: app Cargo target (zsh uses it)."));
+        assert!(text.contains("No build makes this again: app verified in target."));
+        let many: Vec<String> = (1..8).map(|number| number.to_string()).collect();
+        assert_eq!(first_names(&many), "1, 2, 3, 4, 5 and 2 more");
     }
 }
