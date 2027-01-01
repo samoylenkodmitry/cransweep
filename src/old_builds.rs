@@ -7,8 +7,8 @@
 //! 1.100. It removes none of them. Worktrees that share the folder add a build
 //! for each copy of the source, and so does each revision of a dependency from
 //! git. What a build of the last day links stays in any case. The tool
-//! `cargo-seed` prunes by the same limits, but it knows no other copies and does
-//! not ask what links a build.
+//! `cargo-seed` prunes by the same limits but leaves builds of other copies to
+//! the person, because it runs without a question.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
