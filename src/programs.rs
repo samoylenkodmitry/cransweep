@@ -51,6 +51,8 @@ pub struct Swap {
 // Some programs start helpers from a file that goes at once, and an update
 // replaces the files of programs that restart a moment later.
 const LEFT_AFTER: Duration = Duration::from_secs(3_600);
+// An app starts its crash reporter in its first seconds.
+const HELPER_AFTER: Duration = Duration::from_secs(10);
 // A build, a test and the start of an app need much for minutes.
 const HUNGRY_AFTER: Duration = Duration::from_secs(3_600);
 // The part of one processor core that counts as busy.
@@ -145,6 +147,7 @@ fn left(programs: &[Program], services: &HashSet<u32>, me: u32) -> Vec<Item> {
                 && program.runs >= LEFT_AFTER
                 && orphan(programs, program)
                 && !services.contains(&program.pid)
+                && !helps(programs, services, program)
                 && !family.contains(&program.pid)
         })
         .filter_map(|program| {
@@ -266,6 +269,22 @@ fn orphan(programs: &[Program], program: &Program) -> bool {
         })
 }
 
+// Whether `program` belongs to an app that still runs. A crash reporter has no
+// parent from its start, so it looks forgotten after an update of its app.
+fn helps(programs: &[Program], services: &HashSet<u32>, program: &Program) -> bool {
+    let Some(mine) = bundle(&program.command) else {
+        return false;
+    };
+    programs.iter().any(|app| {
+        services.contains(&app.pid)
+            && bundle(&app.command) == Some(mine)
+            && app
+                .runs
+                .checked_sub(program.runs)
+                .is_some_and(|gap| gap <= HELPER_AFTER)
+    })
+}
+
 // `me` and the programs in which it runs, such as a terminal.
 fn ancestors(programs: &[Program], me: u32) -> HashSet<u32> {
     let mut family = HashSet::new();
@@ -282,11 +301,17 @@ fn ancestors(programs: &[Program], me: u32) -> HashSet<u32> {
     family
 }
 
-// The name of the app whose bundle has the program of `command`.
-fn app(command: &str) -> Option<&str> {
+// The path of the app whose bundle has the program of `command`, without its
+// ending.
+fn bundle(command: &str) -> Option<&str> {
     let (path, _) = command.split_once(".app/")?;
-    let name = path.rsplit('/').next()?;
-    (path.starts_with('/') && !name.is_empty()).then_some(name)
+    path.starts_with('/').then_some(path)
+}
+
+// The name of that app.
+fn app(command: &str) -> Option<&str> {
+    let name = bundle(command)?.rsplit('/').next()?;
+    (!name.is_empty()).then_some(name)
 }
 
 fn short(command: &str) -> String {
@@ -375,7 +400,8 @@ mod tests {
                 ..program(ME, "cransweep")
             },
         ];
-        let items = left(&programs, &HashSet::from([16]), ME);
+        let services = HashSet::from([16]);
+        let items = left(&programs, &services, ME);
         assert_eq!(labels(&items), ["old", "left-to-the-session"]);
         let first = &items[0];
         assert!(first.optional && first.busy.is_none());
@@ -390,6 +416,32 @@ mod tests {
         assert_eq!(
             first.note.as_deref(),
             Some("Its file is deleted. It runs for 4 days and used 1 hour of processor time.")
+        );
+    }
+
+    #[test]
+    fn the_crash_reporter_of_an_app_that_runs_is_not_left_over() {
+        let part = |pid, name: &str, app: &str, runs| Program {
+            runs,
+            command: format!("/Applications/{app}.app/Contents/{name}"),
+            ..program(pid, name)
+        };
+        let second = Duration::from_secs(1);
+        let programs = vec![
+            part(20, "Chat", "Chat", 50 * HOUR + 2 * second),
+            part(21, "its-reporter", "Chat", 50 * HOUR),
+            part(22, "reporter-of-the-last-start", "Chat", 90 * HOUR),
+            part(23, "reporter-of-a-later-start", "Chat", 40 * HOUR),
+            part(24, "reporter-of-another-app", "Mail", 50 * HOUR),
+        ];
+        let items = left(&programs, &HashSet::from([20]), ME);
+        assert_eq!(
+            labels(&items),
+            [
+                "reporter-of-the-last-start  Chat",
+                "reporter-of-a-later-start  Chat",
+                "reporter-of-another-app  Mail"
+            ]
         );
     }
 
